@@ -4936,4 +4936,60 @@ if gvisor_dir and os.path.exists(gvisor_dir):
                     f.write(tc_code)
         print(f"  ✔ [gVisor 内核调优] InitialCwnd=64 ({patched_cwnd} 处)，Cubic 0.82 黄金抗丢包 ({patched_cc} 处)")
 
+# =========================================================================
+# 9. 合入上游 PR #7372 (Fix noise after udphop：跳口后自动同步补发噪声，幂等保护)
+# =========================================================================
+import subprocess
+import urllib.request
+
+if os.path.exists("transport/internet/finalmask/udphop"):
+    pr7372_url = "https://github.com/XTLS/Xray-core/pull/7372.patch"
+    pr7372_file = "_pr7372_noise_udphop.patch"
+    try:
+        req = urllib.request.Request(pr7372_url, headers={"User-Agent": "xray-patch/1.0"})
+        with urllib.request.urlopen(req, timeout=20) as resp:
+            with open(pr7372_file, "wb") as pf:
+                pf.write(resp.read())
+    except Exception as e:
+        r_dl = subprocess.run(
+            ["curl", "-fsSL", pr7372_url, "-o", pr7372_file],
+            capture_output=True,
+            text=True,
+        )
+        if r_dl.returncode != 0 or not os.path.exists(pr7372_file):
+            raise RuntimeError(f"❌ 下载 PR #7372 补丁失败: {e} | {r_dl.stderr.strip()}")
+
+    try:
+        rev = subprocess.run(
+            ["git", "apply", "--reverse", "--check", "--ignore-whitespace", pr7372_file],
+            capture_output=True,
+            text=True,
+        )
+        if rev.returncode == 0:
+            print("  ✔ [Finalmask] PR #7372 (Fix noise after udphop) 已合入 (幂等跳过)")
+        else:
+            chk = subprocess.run(
+                ["git", "apply", "--check", "--ignore-whitespace", pr7372_file],
+                capture_output=True,
+                text=True,
+            )
+            if chk.returncode == 0:
+                res = subprocess.run(
+                    ["git", "apply", "--ignore-whitespace", pr7372_file],
+                    capture_output=True,
+                    text=True,
+                )
+            else:
+                res = subprocess.run(
+                    ["git", "apply", "--3way", "--ignore-whitespace", pr7372_file],
+                    capture_output=True,
+                    text=True,
+                )
+            if res.returncode != 0:
+                raise RuntimeError(f"❌ 应用 PR #7372 补丁失败:\n{res.stderr.strip()}")
+            print("  ✔ [Finalmask] PR #7372 (Fix noise after udphop) 补丁合入成功")
+    finally:
+        if os.path.exists(pr7372_file):
+            os.remove(pr7372_file)
+
 print("🎉 Xray 核心所有定制补丁注入完成！请执行编译即可。")
