@@ -4992,4 +4992,34 @@ if os.path.exists("transport/internet/finalmask/udphop"):
         if os.path.exists(pr7372_file):
             os.remove(pr7372_file)
 
+# =========================================================================
+# 10. 为原生 WireGuard 节点注入默认 25 秒 KeepAlive (防 v2rayN 闲置断连)
+# =========================================================================
+wg_dir = "proxy/wireguard"
+if os.path.exists(wg_dir):
+    patched_wg_ka = False
+    for fname in os.listdir(wg_dir):
+        if not fname.endswith(".go"):
+            continue
+        fpath = os.path.join(wg_dir, fname)
+        with open(fpath, "r", encoding="utf-8") as f:
+            wg_code = f.read()
+        if "[WG-KEEPALIVE]" in wg_code:
+            patched_wg_ka = True
+            break
+        new_wg_code, n_ka = re.subn(
+            r"([ \t]*)if\s+([a-zA-Z0-9_.]+)\.KeepAlive\s*>\s*0\s*\{",
+            r"\1if \2.KeepAlive <= 0 {\n\1\t\2.KeepAlive = 25 // [WG-KEEPALIVE] 原生节点默认 25s 保活\n\1}\n\1if \2.KeepAlive > 0 {",
+            wg_code,
+            count=1,
+        )
+        if n_ka > 0:
+            with open(fpath, "w", encoding="utf-8") as f:
+                f.write(new_wg_code)
+            patched_wg_ka = True
+            print(f"  ✔ [WireGuard 保活] 已在 {fpath} 注入默认 25s KeepAlive")
+            break
+    if not patched_wg_ka:
+        print("  ⚠ [WireGuard 保活] 未匹配到 KeepAlive 判断分支，请检查 proxy/wireguard 源码")
+
 print("🎉 Xray 核心所有定制补丁注入完成！请执行编译即可。")
