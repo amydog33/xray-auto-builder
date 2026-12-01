@@ -5006,10 +5006,11 @@ if os.path.exists(wg_dir):
             wg_code = f.read()
         if "[WG-KEEPALIVE]" in wg_code:
             patched_wg_ka = True
+            print(f"  ✔ [WireGuard 保活] {fpath} 已包含补丁")
             break
         new_wg_code, n_ka = re.subn(
-            r"([ \t]*)if\s+([a-zA-Z0-9_.]+)\.KeepAlive\s*>\s*0\s*\{",
-            r"\1if \2.KeepAlive <= 0 {\n\1\t\2.KeepAlive = 25 // [WG-KEEPALIVE] 原生节点默认 25s 保活\n\1}\n\1if \2.KeepAlive > 0 {",
+            r"([ \t]*)if\s+([a-zA-Z0-9_.]+)\.KeepAlive\s*(?:!=|>)\s*0\s*\{",
+            r"\1if \2.KeepAlive == 0 {\n\1\t\2.KeepAlive = 25 // [WG-KEEPALIVE] 原生节点默认 25s 保活\n\1}\n\1if \2.KeepAlive != 0 {",
             wg_code,
             count=1,
         )
