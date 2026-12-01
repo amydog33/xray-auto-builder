@@ -4998,6 +4998,18 @@ if os.path.exists("transport/internet/finalmask/udphop"):
 wg_dir = "proxy/wireguard"
 if os.path.exists(wg_dir):
     patched_wg_ka = False
+    ka_pattern = re.compile(
+        r'([ \t]*)if\s+([a-zA-Z0-9_.]+)\.KeepAlive\s*!=\s*""\s*\{[ \t]*\r?\n'
+        r'([ \t]*)([a-zA-Z0-9_.]+)\.WriteString\("persistent_keepalive_interval="\s*\+\s*\2\.KeepAlive\s*\+\s*"\\n"\)[ \t]*\r?\n'
+        r'\1\}'
+    )
+    ka_repl = (
+        r'\1if \2.KeepAlive != "" && \2.KeepAlive != "0" {\n'
+        r'\3\4.WriteString("persistent_keepalive_interval=" + \2.KeepAlive + "\\n")\n'
+        r'\1} else {\n'
+        r'\3\4.WriteString("persistent_keepalive_interval=25\\n") // [WG-KEEPALIVE]\n'
+        r'\1}'
+    )
     for fname in os.listdir(wg_dir):
         if not fname.endswith(".go"):
             continue
@@ -5007,20 +5019,14 @@ if os.path.exists(wg_dir):
         if "[WG-KEEPALIVE]" in wg_code:
             patched_wg_ka = True
             print(f"  ✔ [WireGuard 保活] {fpath} 已包含补丁")
-            break
-        new_wg_code, n_ka = re.subn(
-            r"([ \t]*)if\s+([a-zA-Z0-9_.]+)\.KeepAlive\s*(?:!=|>)\s*0\s*\{",
-            r"\1if \2.KeepAlive == 0 {\n\1\t\2.KeepAlive = 25 // [WG-KEEPALIVE] 原生节点默认 25s 保活\n\1}\n\1if \2.KeepAlive != 0 {",
-            wg_code,
-            count=1,
-        )
+            continue
+        new_wg_code, n_ka = ka_pattern.subn(ka_repl, wg_code)
         if n_ka > 0:
             with open(fpath, "w", encoding="utf-8") as f:
                 f.write(new_wg_code)
             patched_wg_ka = True
             print(f"  ✔ [WireGuard 保活] 已在 {fpath} 注入默认 25s KeepAlive")
-            break
     if not patched_wg_ka:
-        print("  ⚠ [WireGuard 保活] 未匹配到 KeepAlive 判断分支，请检查 proxy/wireguard 源码")
+        print("  ⚠ [WireGuard 保活] 未匹配到 KeepAlive 拼接逻辑，请检查 proxy/wireguard 源码")
 
 print("🎉 Xray 核心所有定制补丁注入完成！请执行编译即可。")
