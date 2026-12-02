@@ -4903,130 +4903,298 @@ func dialOpenVPNSessionCore(serverDest net.Destination, dialer internet.Dialer, 
     print("  ✔ [Go Mod] 已同步 gVisor 与全协议依赖树")
 
 # =========================================================================
-# 8. 激进调优：修改 $GOMODCACHE 中的 gVisor TCP 源码 (InitialCwnd=64 + Cubic 0.82)
+# 8. WARP / WireGuard 性能与稳定性综合补丁
+#    (gVisor TCP 调优 + PR #7372 + 默认 25s KeepAlive + 握手超时自动换端口)
 # =========================================================================
-gvisor_dir = os.popen('go list -m -f "{{.Dir}}" gvisor.dev/gvisor').read().strip()
-if gvisor_dir and os.path.exists(gvisor_dir):
-    gvisor_tcp_dir = os.path.join(gvisor_dir, "pkg", "tcpip", "transport", "tcp")
-    if os.path.exists(gvisor_tcp_dir):
-        patched_cwnd = 0
-        patched_cc = 0
-        for fname in os.listdir(gvisor_tcp_dir):
-            if not fname.endswith(".go"):
-                continue
-            fpath = os.path.join(gvisor_tcp_dir, fname)
-            try:
-                os.chmod(fpath, stat.S_IWRITE | stat.S_IREAD)
-            except Exception:
-                pass
-            with open(fpath, "r", encoding="utf-8") as f:
-                tc_code = f.read()
-            orig_tc = tc_code
+def patch_warp_suite(
+    enable_gvisor=True,
+    enable_pr7372=True,
+    enable_keepalive=True,
+    enable_rebind=True,
+):
+    import os
+    import re
+    import stat
+    import subprocess
+    import urllib.request
 
-            tc_code, n1 = re.subn(r"\bInitialCwnd\s*=\s*\d+\b", "InitialCwnd = 64", tc_code)
-            patched_cwnd += n1
-
-            if fname == "cubic.go":
-                tc_code, n2 = re.subn(r"(?<![\d.])0\.[789]\d*\b", "0.82", tc_code)
-                tc_code, n3 = re.subn(r"\*\s*[789]\s*/\s*10\b", "* 82 / 100", tc_code)
-                patched_cc += (n2 + n3)
-
-            if tc_code != orig_tc:
-                with open(fpath, "w", encoding="utf-8") as f:
-                    f.write(tc_code)
-        print(f"  ✔ [gVisor 内核调优] InitialCwnd=64 ({patched_cwnd} 处)，Cubic 0.82 黄金抗丢包 ({patched_cc} 处)")
-
-# =========================================================================
-# 9. 合入上游 PR #7372 (Fix noise after udphop：跳口后自动同步补发噪声，幂等保护)
-# =========================================================================
-import subprocess
-import urllib.request
-
-if os.path.exists("transport/internet/finalmask/udphop"):
-    pr7372_url = "https://github.com/XTLS/Xray-core/pull/7372.patch"
-    pr7372_file = "_pr7372_noise_udphop.patch"
-    try:
-        req = urllib.request.Request(pr7372_url, headers={"User-Agent": "xray-patch/1.0"})
-        with urllib.request.urlopen(req, timeout=20) as resp:
-            with open(pr7372_file, "wb") as pf:
-                pf.write(resp.read())
-    except Exception as e:
-        r_dl = subprocess.run(
-            ["curl", "-fsSL", pr7372_url, "-o", pr7372_file],
+    # 8.1 gVisor TCP 内核调优 (InitialCwnd=64 + Cubic 0.82)
+    if enable_gvisor:
+        r_gv = subprocess.run(
+            ["go", "list", "-m", "-f", "{{.Dir}}", "gvisor.dev/gvisor"],
             capture_output=True,
             text=True,
         )
-        if r_dl.returncode != 0 or not os.path.exists(pr7372_file):
-            raise RuntimeError(f"❌ 下载 PR #7372 补丁失败: {e} | {r_dl.stderr.strip()}")
+        gvisor_dir = r_gv.stdout.strip() if r_gv.returncode == 0 else ""
+        gvisor_tcp_dir = os.path.join(gvisor_dir, "pkg", "tcpip", "transport", "tcp") if gvisor_dir else ""
+        if gvisor_tcp_dir and os.path.exists(gvisor_tcp_dir):
+            patched_cwnd = 0
+            patched_cc = 0
+            for fname in os.listdir(gvisor_tcp_dir):
+                if not fname.endswith(".go"):
+                    continue
+                fpath = os.path.join(gvisor_tcp_dir, fname)
+                try:
+                    os.chmod(fpath, stat.S_IWRITE | stat.S_IREAD)
+                except Exception:
+                    pass
+                with open(fpath, "r", encoding="utf-8") as f:
+                    tc_code = f.read()
+                orig_tc = tc_code
 
-    try:
-        rev = subprocess.run(
-            ["git", "apply", "--reverse", "--check", "--ignore-whitespace", pr7372_file],
-            capture_output=True,
-            text=True,
-        )
-        if rev.returncode == 0:
-            print("  ✔ [Finalmask] PR #7372 (Fix noise after udphop) 已合入 (幂等跳过)")
+                tc_code, n1 = re.subn(r"\bInitialCwnd\s*=\s*\d+\b", "InitialCwnd = 64", tc_code)
+                patched_cwnd += n1
+
+                if fname == "cubic.go":
+                    tc_code, n2 = re.subn(r"(?<![\d.])0\.[789]\d*\b", "0.82", tc_code)
+                    tc_code, n3 = re.subn(r"\*\s*[789]\s*/\s*10\b", "* 82 / 100", tc_code)
+                    patched_cc += n2 + n3
+
+                if tc_code != orig_tc:
+                    with open(fpath, "w", encoding="utf-8", newline="\n") as f:
+                        f.write(tc_code)
+            print(f"  ✔ [WARP/gVisor] InitialCwnd=64 ({patched_cwnd} 处)，Cubic 0.82 ({patched_cc} 处)")
         else:
-            chk = subprocess.run(
-                ["git", "apply", "--check", "--ignore-whitespace", pr7372_file],
+            print("  ⚠ [WARP/gVisor] 未找到 gVisor 源码目录，跳过 TCP 调优")
+
+    # 8.2 合入上游 PR #7372 (Fix noise after udphop，幂等保护)
+    if enable_pr7372 and os.path.exists("transport/internet/finalmask/udphop"):
+        pr_url = "https://github.com/XTLS/Xray-core/pull/7372.patch"
+        pr_file = "_pr7372_noise_udphop.patch"
+        try:
+            req = urllib.request.Request(pr_url, headers={"User-Agent": "xray-patch/1.0"})
+            with urllib.request.urlopen(req, timeout=20) as resp:
+                with open(pr_file, "wb") as pf:
+                    pf.write(resp.read())
+        except Exception as e:
+            r_dl = subprocess.run(["curl", "-fsSL", pr_url, "-o", pr_file], capture_output=True, text=True)
+            if r_dl.returncode != 0 or not os.path.exists(pr_file):
+                raise RuntimeError(f"❌ 下载 PR #7372 补丁失败: {e} | {r_dl.stderr.strip()}")
+
+        try:
+            rev = subprocess.run(
+                ["git", "apply", "--reverse", "--check", "--ignore-whitespace", pr_file],
                 capture_output=True,
                 text=True,
             )
-            if chk.returncode == 0:
-                res = subprocess.run(
-                    ["git", "apply", "--ignore-whitespace", pr7372_file],
-                    capture_output=True,
-                    text=True,
-                )
+            if rev.returncode == 0:
+                print("  ✔ [WARP/Finalmask] PR #7372 已合入 (幂等跳过)")
             else:
-                res = subprocess.run(
-                    ["git", "apply", "--3way", "--ignore-whitespace", pr7372_file],
+                chk = subprocess.run(
+                    ["git", "apply", "--check", "--ignore-whitespace", pr_file],
                     capture_output=True,
                     text=True,
                 )
-            if res.returncode != 0:
-                raise RuntimeError(f"❌ 应用 PR #7372 补丁失败:\n{res.stderr.strip()}")
-            print("  ✔ [Finalmask] PR #7372 (Fix noise after udphop) 补丁合入成功")
-    finally:
-        if os.path.exists(pr7372_file):
-            os.remove(pr7372_file)
+                cmd = (
+                    ["git", "apply", "--ignore-whitespace", pr_file]
+                    if chk.returncode == 0
+                    else ["git", "apply", "--3way", "--ignore-whitespace", pr_file]
+                )
+                res = subprocess.run(cmd, capture_output=True, text=True)
+                if res.returncode != 0:
+                    raise RuntimeError(f"❌ 应用 PR #7372 补丁失败:\n{res.stderr.strip()}")
+                print("  ✔ [WARP/Finalmask] PR #7372 补丁合入成功")
+        finally:
+            if os.path.exists(pr_file):
+                os.remove(pr_file)
 
-# =========================================================================
-# 10. 为原生 WireGuard 节点注入默认 25 秒 KeepAlive (防 v2rayN 闲置断连)
-# =========================================================================
-wg_dir = "proxy/wireguard"
-if os.path.exists(wg_dir):
-    patched_wg_ka = False
-    ka_pattern = re.compile(
-        r'([ \t]*)if\s+([a-zA-Z0-9_.]+)\.KeepAlive\s*!=\s*""\s*\{[ \t]*\r?\n'
-        r'([ \t]*)([a-zA-Z0-9_.]+)\.WriteString\("persistent_keepalive_interval="\s*\+\s*\2\.KeepAlive\s*\+\s*"\\n"\)[ \t]*\r?\n'
-        r'\1\}'
-    )
-    ka_repl = (
-        r'\1if \2.KeepAlive != "" && \2.KeepAlive != "0" {\n'
-        r'\3\4.WriteString("persistent_keepalive_interval=" + \2.KeepAlive + "\\n")\n'
-        r'\1} else {\n'
-        r'\3\4.WriteString("persistent_keepalive_interval=25\\n") // [WG-KEEPALIVE]\n'
-        r'\1}'
-    )
-    for fname in os.listdir(wg_dir):
-        if not fname.endswith(".go"):
-            continue
-        fpath = os.path.join(wg_dir, fname)
-        with open(fpath, "r", encoding="utf-8") as f:
-            wg_code = f.read()
-        if "[WG-KEEPALIVE]" in wg_code:
-            patched_wg_ka = True
-            print(f"  ✔ [WireGuard 保活] {fpath} 已包含补丁")
-            continue
-        new_wg_code, n_ka = ka_pattern.subn(ka_repl, wg_code)
-        if n_ka > 0:
-            with open(fpath, "w", encoding="utf-8") as f:
-                f.write(new_wg_code)
-            patched_wg_ka = True
-            print(f"  ✔ [WireGuard 保活] 已在 {fpath} 注入默认 25s KeepAlive")
-    if not patched_wg_ka:
-        print("  ⚠ [WireGuard 保活] 未匹配到 KeepAlive 拼接逻辑，请检查 proxy/wireguard 源码")
+    wg_dir = "proxy/wireguard"
+    if not os.path.exists(wg_dir):
+        return
+
+    # 8.3 原生 WireGuard 节点默认注入 25s KeepAlive (防 v2rayN 闲置断连)
+    if enable_keepalive:
+        patched_ka = False
+        ka_pattern = re.compile(
+            r'([ \t]*)if\s+([a-zA-Z0-9_.]+)\.KeepAlive\s*!=\s*""\s*\{[ \t]*\r?\n'
+            r'([ \t]*)([a-zA-Z0-9_.]+)\.WriteString\("persistent_keepalive_interval="\s*\+\s*\2\.KeepAlive\s*\+\s*"\\n"\)[ \t]*\r?\n'
+            r'\1\}'
+        )
+        ka_repl = (
+            r'\1if \2.KeepAlive != "" && \2.KeepAlive != "0" {\n'
+            r'\3\4.WriteString("persistent_keepalive_interval=" + \2.KeepAlive + "\\n")\n'
+            r'\1} else {\n'
+            r'\3\4.WriteString("persistent_keepalive_interval=25\\n") // [WG-KEEPALIVE]\n'
+            r'\1}'
+        )
+        for fname in os.listdir(wg_dir):
+            if not fname.endswith(".go"):
+                continue
+            fpath = os.path.join(wg_dir, fname)
+            with open(fpath, "r", encoding="utf-8") as f:
+                wg_code = f.read()
+            if "[WG-KEEPALIVE]" in wg_code:
+                patched_ka = True
+                print(f"  ✔ [WARP/KeepAlive] {fpath} 已包含补丁 (幂等跳过)")
+                continue
+            new_code, n_ka = ka_pattern.subn(ka_repl, wg_code)
+            if n_ka > 0:
+                with open(fpath, "w", encoding="utf-8", newline="\n") as f:
+                    f.write(new_code)
+                patched_ka = True
+                print(f"  ✔ [WARP/KeepAlive] 已在 {fpath} 注入默认 25s KeepAlive")
+        if not patched_ka:
+            print("  ⚠ [WARP/KeepAlive] 未匹配到 KeepAlive 拼接逻辑，请检查 proxy/wireguard 源码")
+
+    # 8.4 握手超时自动热切本地 UDP 端口并重发 noise-pro ([WG-REBIND])
+    if enable_rebind:
+        bind_path = os.path.join(wg_dir, "bind.go")
+        if os.path.exists(bind_path):
+            with open(bind_path, "r", encoding="utf-8") as f:
+                bind_code = f.read()
+            if "[WG-REBIND]" in bind_code:
+                print(f"  ✔ [WARP/Rebind] {bind_path} 已包含补丁 (幂等跳过)")
+            else:
+                bind_replacements = [
+                    (
+                        '\t"sync"\n\t"syscall"',
+                        '\t"sync"\n\t"syscall"\n\t"time"',
+                    ),
+                    (
+                        '\tnet.PacketConn\n\tcloseCh chan struct{}\n\tmu      sync.Mutex\n}',
+                        '\tnet.PacketConn\n\tcloseCh    chan struct{}\n\tmu         sync.Mutex\n\thsStreak   int\n\trebinding  bool\n\tlastRebind time.Time\n}',
+                    ),
+                    (
+                        '''\tb.PacketConn = c
+\tch := make(chan struct{})
+\tb.closeCh = ch
+
+\treturn []conn.ReceiveFunc{
+\t\tfunc(bufs [][]byte, sizes []int, eps []conn.Endpoint) (n int, err error) {
+\t\t\tfor {
+\t\t\t\tn, addr, err := c.ReadFrom(bufs[0])
+\t\t\t\tif err != nil {
+\t\t\t\t\tif goerrors.Is(err, io.EOF) || goerrors.Is(err, io.ErrClosedPipe) || goerrors.Is(err, net.ErrClosed) {
+\t\t\t\t\t\tselect {
+\t\t\t\t\t\tcase <-ch:
+\t\t\t\t\t\tdefault:
+\t\t\t\t\t\t\terrors.LogErrorInner(context.Background(), err, "unexpected closed")
+\t\t\t\t\t\t\tif b.downFunc != nil {
+\t\t\t\t\t\t\t\tgo func() {
+\t\t\t\t\t\t\t\t\tcommon.Must(b.downFunc())
+\t\t\t\t\t\t\t\t}()
+\t\t\t\t\t\t\t}
+\t\t\t\t\t\t}
+\t\t\t\t\t\treturn 0, net.ErrClosed
+\t\t\t\t\t}
+\t\t\t\t\terrors.LogErrorInner(context.Background(), err, "bind recv err")
+\t\t\t\t\tcontinue
+\t\t\t\t}
+\t\t\t\tif n > 3 {''',
+                        '''\tb.PacketConn = c
+\tch := make(chan struct{})
+\tb.closeCh = ch
+\tb.hsStreak = 0
+\tb.rebinding = false
+\tb.lastRebind = time.Time{}
+
+\treturn []conn.ReceiveFunc{
+\t\tfunc(bufs [][]byte, sizes []int, eps []conn.Endpoint) (n int, err error) {
+\t\t\tfor {
+\t\t\t\tb.mu.Lock()
+\t\t\t\tcur := b.PacketConn
+\t\t\t\tb.mu.Unlock()
+\t\t\t\tif cur == nil {
+\t\t\t\t\treturn 0, net.ErrClosed
+\t\t\t\t}
+\t\t\t\tn, addr, err := cur.ReadFrom(bufs[0])
+\t\t\t\tif err != nil {
+\t\t\t\t\tb.mu.Lock()
+\t\t\t\t\tswapped := b.PacketConn != nil && b.PacketConn != cur
+\t\t\t\t\tb.mu.Unlock()
+\t\t\t\t\tif swapped {
+\t\t\t\t\t\tcontinue
+\t\t\t\t\t}
+\t\t\t\t\tif goerrors.Is(err, io.EOF) || goerrors.Is(err, io.ErrClosedPipe) || goerrors.Is(err, net.ErrClosed) {
+\t\t\t\t\t\tselect {
+\t\t\t\t\t\tcase <-ch:
+\t\t\t\t\t\tdefault:
+\t\t\t\t\t\t\terrors.LogErrorInner(context.Background(), err, "unexpected closed")
+\t\t\t\t\t\t\tif b.downFunc != nil {
+\t\t\t\t\t\t\t\tgo func() {
+\t\t\t\t\t\t\t\t\tcommon.Must(b.downFunc())
+\t\t\t\t\t\t\t\t}()
+\t\t\t\t\t\t\t}
+\t\t\t\t\t\t}
+\t\t\t\t\t\treturn 0, net.ErrClosed
+\t\t\t\t\t}
+\t\t\t\t\terrors.LogErrorInner(context.Background(), err, "bind recv err")
+\t\t\t\t\tcontinue
+\t\t\t\t}
+\t\t\t\tb.mu.Lock()
+\t\t\t\tb.hsStreak = 0
+\t\t\t\tb.mu.Unlock()
+\t\t\t\tif n > 3 {''',
+                    ),
+                    (
+                        '''func (b *bind) Send(bufs [][]byte, ep conn.Endpoint) (err error) {
+\tb.mu.Lock()
+\tc := b.PacketConn
+\tb.mu.Unlock()
+
+\tif c == nil {''',
+                        '''func (b *bind) Send(bufs [][]byte, ep conn.Endpoint) (err error) {
+\tb.mu.Lock()
+\tc := b.PacketConn
+\tneedRebind := false
+\tif c != nil && len(bufs) > 0 && len(bufs[0]) == 148 && bufs[0][0] == 1 {
+\t\tb.hsStreak++
+\t\tif b.hsStreak >= 2 && !b.rebinding && time.Since(b.lastRebind) >= 10*time.Second {
+\t\t\tneedRebind = true
+\t\t\tb.rebinding = true
+\t\t\tb.lastRebind = time.Now()
+\t\t\tb.hsStreak = 1
+\t\t}
+\t}
+\tctx := b.ctx
+\tb.mu.Unlock()
+
+\tif needRebind {
+\t\trebindCtx := context.Background()
+\t\tif ctx != nil {
+\t\t\trebindCtx = context.WithoutCancel(ctx)
+\t\t}
+\t\tnewConn, rerr := b.listenFunc(rebindCtx)
+\t\tb.mu.Lock()
+\t\tb.rebinding = false
+\t\tif rerr == nil && b.PacketConn != nil {
+\t\t\toldConn := b.PacketConn
+\t\t\tb.PacketConn = newConn
+\t\t\tc = newConn
+\t\t\tb.mu.Unlock()
+\t\t\t_ = oldConn.Close()
+\t\t\terrors.LogWarning(context.Background(), "[WG-REBIND] handshake timeout, switched to new local UDP port")
+\t\t} else {
+\t\t\tb.mu.Unlock()
+\t\t\tif newConn != nil {
+\t\t\t\t_ = newConn.Close()
+\t\t\t}
+\t\t\tif rerr != nil {
+\t\t\t\terrors.LogWarningInner(context.Background(), rerr, "[WG-REBIND] rebind failed")
+\t\t\t}
+\t\t}
+\t}
+
+\tif c == nil {''',
+                    ),
+                ]
+                ok = True
+                for idx, (old, new) in enumerate(bind_replacements, 1):
+                    if old in bind_code:
+                        bind_code = bind_code.replace(old, new, 1)
+                    else:
+                        ok = False
+                        print(f"  ⚠ [WARP/Rebind] 第 {idx} 处锚点未匹配，请检查 {bind_path}")
+                if ok:
+                    with open(bind_path, "w", encoding="utf-8", newline="\n") as f:
+                        f.write(bind_code)
+                    print(f"  ✔ [WARP/Rebind] 已在 {bind_path} 注入握手超时自动换端口补丁")
+
+patch_warp_suite(
+    enable_gvisor=True,
+    enable_pr7372=True,
+    enable_keepalive=True,
+    enable_rebind=True,
+)
 
 print("🎉 Xray 核心所有定制补丁注入完成！请执行编译即可。")
