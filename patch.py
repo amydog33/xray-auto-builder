@@ -388,6 +388,7 @@ import (
 	"crypto/cipher"
 	"crypto/rand"
 	"crypto/rc4"
+	"crypto/sha1"
 	"crypto/sha256"
 	"crypto/tls"
 	"encoding/binary"
@@ -489,26 +490,41 @@ func (p *sePipe) writeSoftEtherFrames(ethFrames [][]byte) error {
 }
 
 type seUDPAccel struct {
-	conn         net.Conn
-	version      uint32
-	serverPort   uint16
-	serverCookie uint32
-	clientCookie uint32
-	clientKeyV1  [20]byte
-	serverKeyV1  [20]byte
-	aeadSend     cipher.AEAD
-	aeadRecv     cipher.AEAD
-	noncePrefix  [12]byte
-	txSeq        atomic.Uint64
-	startNano    int64
-	serverTick   atomic.Uint64
-	lastRxNano   atomic.Int64
-	ready        atomic.Bool
-	readyCh      chan struct{}
-	closed       atomic.Bool
-	writeMu      sync.Mutex
-	txPlain      [2200]byte
-	txOut        [2300]byte
+	conn           net.Conn
+	version        uint32
+	plainText      bool
+	fastDetect     bool
+	serverPort     uint16
+	serverCookie   uint32
+	clientCookie   uint32
+	clientKeyV1    [20]byte
+	serverKeyV1    [20]byte
+	aeadSend       cipher.AEAD
+	aeadRecv       cipher.AEAD
+	noncePrefix    [12]byte
+	txSeq          atomic.Uint64
+	startNano      int64
+	serverTick     atomic.Uint64
+	lastRecvMyTick atomic.Uint64
+	lastRxNano     atomic.Int64
+	ready          atomic.Bool
+	readyCh        chan struct{}
+	closed         atomic.Bool
+	writeMu        sync.Mutex
+	txPlain        [2200]byte
+	txOut          [2300]byte
+}
+
+func updateMaxUint64(dst *atomic.Uint64, val uint64) {
+	for {
+		cur := dst.Load()
+		if val <= cur {
+			return
+		}
+		if dst.CompareAndSwap(cur, val) {
+			return
+		}
+	}
 }
 
 func (u *seUDPAccel) close() {
@@ -527,7 +543,11 @@ func (u *seUDPAccel) isReady() bool {
 	if u == nil || u.closed.Load() || !u.ready.Load() {
 		return false
 	}
-	return time.Now().UnixNano()-u.lastRxNano.Load() < int64(25*time.Second)
+	limit := 20 * time.Second
+	if u.fastDetect {
+		limit = 12 * time.Second
+	}
+	return time.Now().UnixNano()-u.lastRxNano.Load() < int64(limit)
 }
 
 func trySetUDPBuffers(conn net.Conn, bytes int) {
@@ -553,11 +573,20 @@ func (u *seUDPAccel) sendFrame(eth []byte) error {
 	if u == nil || u.closed.Load() || u.conn == nil || len(eth) > 2048 {
 		return io.ErrClosedPipe
 	}
+
+	seq := u.txSeq.Add(1)
+	padSize := 0
 	extra := 0
-	if u.version == 1 {
-		extra = 20
+	if !u.plainText {
+		// 对齐官方 UdpAccelSend：附加 0~31 字节零填充，防止 KeepAlive 固定包长特征
+		if len(eth) < 1380 {
+			padSize = int((seq*31 + uint64(len(eth))) & 0x1F)
+		}
+		if u.version == 1 {
+			extra = 20
+		}
 	}
-	plainLen := 23 + len(eth) + extra
+	plainLen := 23 + len(eth) + padSize + extra
 	if plainLen > len(u.txPlain) {
 		return io.ErrShortBuffer
 	}
@@ -575,13 +604,14 @@ func (u *seUDPAccel) sendFrame(eth []byte) error {
 	binary.BigEndian.PutUint16(plain[20:22], uint16(len(eth)))
 	plain[22] = 0
 	copy(plain[23:23+len(eth)], eth)
-	if extra > 0 {
+	if padSize+extra > 0 {
 		clear(plain[23+len(eth) : plainLen])
 	}
 
 	var out []byte
-	seq := u.txSeq.Add(1)
-	if u.version == 2 && u.aeadSend != nil {
+	if u.plainText {
+		out = plain
+	} else if u.version >= 2 && u.aeadSend != nil {
 		nonce := u.txOut[:12]
 		copy(nonce[:4], u.noncePrefix[:4])
 		nonce[0] |= 0x01
@@ -594,7 +624,8 @@ func (u *seUDPAccel) sendFrame(eth []byte) error {
 		var keyIn [40]byte
 		copy(keyIn[:20], u.clientKeyV1[:])
 		copy(keyIn[20:], iv)
-		rc4Key := softEtherSHA0(keyIn[:])
+		// 对齐官方 UdpAccelCalcKeyV1：使用标准 SHA-1(MyKey || IV)
+		rc4Key := sha1.Sum(keyIn[:])
 		c, err := rc4.NewCipher(rc4Key[:])
 		if err != nil {
 			return err
@@ -609,7 +640,12 @@ func (u *seUDPAccel) sendFrame(eth []byte) error {
 
 func (u *seUDPAccel) decryptPacket(pkt []byte) (uint64, byte, []byte, bool) {
 	var plain []byte
-	if u.version == 2 && u.aeadRecv != nil {
+	if u.plainText {
+		if len(pkt) < 23 {
+			return 0, 0, nil, false
+		}
+		plain = pkt
+	} else if u.version >= 2 && u.aeadRecv != nil {
 		if len(pkt) < 12+23+16 {
 			return 0, 0, nil, false
 		}
@@ -625,7 +661,7 @@ func (u *seUDPAccel) decryptPacket(pkt []byte) (uint64, byte, []byte, bool) {
 		var keyIn [40]byte
 		copy(keyIn[:20], u.serverKeyV1[:])
 		copy(keyIn[20:], pkt[:20])
-		rc4Key := softEtherSHA0(keyIn[:])
+		rc4Key := sha1.Sum(keyIn[:])
 		c, err := rc4.NewCipher(rc4Key[:])
 		if err != nil {
 			return 0, 0, nil, false
@@ -645,13 +681,23 @@ func (u *seUDPAccel) decryptPacket(pkt []byte) (uint64, byte, []byte, bool) {
 	if cookie != u.clientCookie {
 		return 0, 0, nil, false
 	}
-	myTick := binary.BigEndian.Uint64(plain[4:12])
+	srvTick := binary.BigEndian.Uint64(plain[4:12])
+	yourTick := binary.BigEndian.Uint64(plain[12:20])
 	dataSize := int(binary.BigEndian.Uint16(plain[20:22]))
 	compressFlag := plain[22]
 	if 23+dataSize > len(plain) {
 		return 0, 0, nil, false
 	}
-	return myTick, compressFlag, plain[23 : 23+dataSize], true
+
+	// 对齐官方 30 秒接收窗口防重放检查
+	prevSrvTick := u.serverTick.Load()
+	if srvTick < prevSrvTick && (prevSrvTick-srvTick) >= 30000 {
+		return 0, 0, nil, false
+	}
+	updateMaxUint64(&u.serverTick, srvTick)
+	updateMaxUint64(&u.lastRecvMyTick, yourTick)
+
+	return srvTick, compressFlag, plain[23 : 23+dataSize], true
 }
 
 type sstpSession struct {
@@ -2071,7 +2117,7 @@ func readSEPackResponse(br *bufio.Reader) (*sePack, error) {
 	return unmarshalSEPack(raw)
 }
 
-func buildSELoginPack(uniqueID, random []byte, enableUDP bool, cliKeyV1 [20]byte, cliKeyV2 [32]byte, cliCookie uint32) []byte {
+func buildSELoginPack(uniqueID, random []byte, enableUDP bool, cliKeyV1 [20]byte, cliKeyV2 [128]byte, cliPort uint32) []byte {
 	p := &sePack{}
 	p.addStr("method", "login")
 	p.addStr("hubname", "VPNGATE")
@@ -2087,8 +2133,7 @@ func buildSELoginPack(uniqueID, random []byte, enableUDP bool, cliKeyV1 [20]byte
 		p.addInt("udp_acceleration_max_version", 2)
 		p.addInt("udp_acceleration_use_encryption", 1)
 		p.addInt("udp_acceleration_client_ip", 0)
-		p.addInt("udp_acceleration_client_port", 10000+(cliCookie%50000))
-		p.addInt("udp_acceleration_client_cookie", cliCookie)
+		p.addInt("udp_acceleration_client_port", cliPort)
 		p.addData("udp_acceleration_client_key", cliKeyV1[:])
 		p.addData("udp_acceleration_client_key_v2", cliKeyV2[:])
 	} else {
@@ -2242,29 +2287,93 @@ func (sess *sstpSession) startSEUDPAccel(connCtx context.Context, serverDest net
 			}
 		}()
 		rxBuf := make([]byte, 4096)
+		consecErr := 0
 		for {
 			n, rErr := udpConn.Read(rxBuf)
 			if rErr != nil {
-				return
+				if u.closed.Load() || !isAlive(sess) || stderrors.Is(rErr, net.ErrClosed) || stderrors.Is(rErr, io.EOF) {
+					return
+				}
+				// 容忍 Windows/NAT 建连初期的瞬时 ICMP/UDP 错误，避免首包误杀
+				consecErr++
+				if consecErr > 15 {
+					return
+				}
+				time.Sleep(80 * time.Millisecond)
+				continue
 			}
-			sTick, compFlag, eth, ok := u.decryptPacket(rxBuf[:n])
+			consecErr = 0
+			_, compFlag, eth, ok := u.decryptPacket(rxBuf[:n])
 			if !ok {
 				continue
 			}
-			u.serverTick.Store(sTick)
 			now := time.Now().UnixNano()
 			u.lastRxNano.Store(now)
 			sess.seLastRxNano.Store(now)
 			u.ready.Store(true)
 			readyOnce.Do(func() {
+				// 收到服务端首个合法回包后立刻回显 serverTick，加速服务端进入 UDP 稳定态
+				go func() {
+					_ = u.sendFrame(nil)
+				}()
 				close(u.readyCh)
-				errors.LogInfo(context.Background(), fmt.Sprintf("[VPNGate-SSL-UDP] 原生 UDP 加速已激活 (%s) | 版本: V%d | UDP端口: %d", sess.seSlotKey, u.version, u.serverPort))
+				errors.LogInfo(context.Background(), fmt.Sprintf("[VPNGate-SSL-UDP] 原生 UDP 加速已激活 (%s) | 版本: V%d | 明文:%v | Fast:%v | UDP端口: %d", sess.seSlotKey, u.version, u.plainText, u.fastDetect, u.serverPort))
 			})
 			if len(eth) > 0 && compFlag == 0 && sess.seFrameHandler != nil {
 				sess.seFrameHandler(eth)
 			}
 		}
 	}()
+
+	go func() {
+		for i := 0; i < 45; i++ {
+			if u.closed.Load() || !isAlive(sess) {
+				return
+			}
+			if u.ready.Load() {
+				break
+			}
+			_ = u.sendFrame(nil)
+			time.Sleep(150 * time.Millisecond)
+		}
+
+		kaInterval := 1000 * time.Millisecond
+		kaTimeout := 20 * time.Second
+		if u.fastDetect {
+			kaInterval = 500 * time.Millisecond
+			kaTimeout = 12 * time.Second
+		}
+
+		ticker := time.NewTicker(kaInterval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-sess.dead:
+				return
+			case <-ticker.C:
+				if u.closed.Load() {
+					return
+				}
+				if u.ready.Load() && time.Now().UnixNano()-u.lastRxNano.Load() > int64(kaTimeout) {
+					errors.LogWarning(context.Background(), fmt.Sprintf("[VPNGate-SSL-UDP] UDP 连续 %v 无响应，断开会话 (%s)", kaTimeout, sess.seSlotKey))
+					u.close()
+					if sess.seUDPOnly && sess.markDead != nil {
+						sess.markDead()
+					}
+					return
+				}
+				if err := u.sendFrame(nil); err != nil {
+					u.close()
+					if sess.seUDPOnly && sess.markDead != nil {
+						sess.markDead()
+					}
+					return
+				}
+			}
+		}
+	}()
+	return nil
+}
 
 	go func() {
 		for i := 0; i < 20; i++ {
@@ -2628,17 +2737,14 @@ func dialSoftEtherNativeSession(serverDest net.Destination, dialer internet.Dial
 	uniqueID := make([]byte, 20)
 	_, _ = rand.Read(uniqueID)
 	var cliKeyV1 [20]byte
-	var cliKeyV2 [32]byte
-	var cookieBuf [4]byte
+	var cliKeyV2 [128]byte
+	var portRand [4]byte
 	_, _ = rand.Read(cliKeyV1[:])
 	_, _ = rand.Read(cliKeyV2[:])
-	_, _ = rand.Read(cookieBuf[:])
-	cliCookie := binary.BigEndian.Uint32(cookieBuf[:])
-	if cliCookie == 0 {
-		cliCookie = 1
-	}
+	_, _ = rand.Read(portRand[:])
+	cliPort := 10000 + (binary.BigEndian.Uint32(portRand[:]) % 50000)
 
-	loginBytes := buildSELoginPack(uniqueID, randomBytes, enableUDP, cliKeyV1, cliKeyV2, cliCookie)
+	loginBytes := buildSELoginPack(uniqueID, randomBytes, enableUDP, cliKeyV1, cliKeyV2, cliPort)
 
 	var welcomePack *sePack
 	err = RunWithWatchdog(rawConn, 7500*time.Millisecond, func() error {
@@ -2693,47 +2799,57 @@ func dialSoftEtherNativeSession(serverDest net.Destination, dialer internet.Dial
 		}
 		srvPort := welcomePack.getInt("udp_acceleration_server_port")
 		srvCookie := welcomePack.getInt("udp_acceleration_server_cookie")
+		srvCliCookie := welcomePack.getInt("udp_acceleration_client_cookie")
 		ver := welcomePack.getInt("udp_acceleration_version")
 		if ver == 0 {
 			ver = 1
 		}
-		if srvPort == 0 || srvPort > 65535 || srvCookie == 0 {
+		plainText := welcomePack.find("udp_acceleration_use_encryption") != nil &&
+			welcomePack.getInt("udp_acceleration_use_encryption") == 0
+		fastDetect := welcomePack.getInt("udp_acceleration_fast_disconnect_detect") != 0
+
+		if srvPort == 0 || srvPort > 65535 || srvCookie == 0 || srvCliCookie == 0 {
 			_ = rawConn.Close()
-			return nil, activePort, fmt.Errorf("UDP 加速参数无效 (flag=%d, port=%d, ver=%d, cookie=%d)",
-				welcomePack.getInt("use_udp_acceleration"), srvPort, ver, srvCookie)
+			return nil, activePort, fmt.Errorf("UDP 加速参数无效 (port=%d, ver=%d, srvCookie=%d, cliCookie=%d)",
+				srvPort, ver, srvCookie, srvCliCookie)
 		}
 		u := &seUDPAccel{
 			version:      ver,
+			plainText:    plainText,
+			fastDetect:   fastDetect,
 			serverPort:   uint16(srvPort),
 			serverCookie: srvCookie,
-			clientCookie: cliCookie,
+			clientCookie: srvCliCookie,
 			clientKeyV1:  cliKeyV1,
 			startNano:    time.Now().UnixNano(),
 			readyCh:      make(chan struct{}),
 		}
 		_, _ = rand.Read(u.noncePrefix[:])
+
+		srvKeyV2 := welcomePack.getData("udp_acceleration_server_key_v2")
+		srvKeyV1 := welcomePack.getData("udp_acceleration_server_key")
 		okKey := false
-		if ver == 2 {
-			srvKeyV2 := welcomePack.getData("udp_acceleration_server_key_v2")
-			if len(srvKeyV2) == 32 {
-				aSend, e1 := chacha20poly1305.New(cliKeyV2[:])
-				aRecv, e2 := chacha20poly1305.New(srvKeyV2)
-				if e1 == nil && e2 == nil {
-					u.aeadSend = aSend
-					u.aeadRecv = aRecv
-					okKey = true
-				}
-			}
-		} else {
-			srvKeyV1 := welcomePack.getData("udp_acceleration_server_key")
-			if len(srvKeyV1) == 20 {
-				copy(u.serverKeyV1[:], srvKeyV1)
+		if plainText {
+			okKey = true
+		} else if ver >= 2 && len(srvKeyV2) >= 32 {
+			// 对齐官方 UdpAccelInitClient：V2 密钥缓冲为 128 字节，ChaCha20-Poly1305 取前 32 字节
+			aSend, e1 := chacha20poly1305.New(cliKeyV2[:32])
+			aRecv, e2 := chacha20poly1305.New(srvKeyV2[:32])
+			if e1 == nil && e2 == nil {
+				u.version = 2
+				u.aeadSend = aSend
+				u.aeadRecv = aRecv
 				okKey = true
 			}
+		} else if len(srvKeyV1) == 20 {
+			// V2 缺失完整密钥但服务端提供了合法 V1 密钥时，仍在纯 UDP 加速内兼容 V1（严禁回落 TCP）
+			u.version = 1
+			copy(u.serverKeyV1[:], srvKeyV1)
+			okKey = true
 		}
 		if !okKey {
 			_ = rawConn.Close()
-			return nil, activePort, fmt.Errorf("UDP 加速密钥无效 (ver=%d)", ver)
+			return nil, activePort, fmt.Errorf("UDP 加速密钥无效 (ver=%d, v2Len=%d, v1Len=%d)", ver, len(srvKeyV2), len(srvKeyV1))
 		}
 		udpAccel = u
 		maxConns = 1
@@ -2949,6 +3065,9 @@ func dialSoftEtherNativeSession(serverDest net.Destination, dialer internet.Dial
 		pkt.DecRef()
 	}
 
+	go sess.runSEReceiveLoop(initPipe)
+	go sess.runSEKeepaliveLoop(initPipe)
+
 	if enableUDP {
 		if err := sess.startSEUDPAccel(connCtx, serverDest, dialer, udpAccel); err != nil {
 			markDead()
@@ -2983,9 +3102,6 @@ func dialSoftEtherNativeSession(serverDest net.Destination, dialer internet.Dial
 			}
 		}
 	}()
-
-	go sess.runSEReceiveLoop(initPipe)
-	go sess.runSEKeepaliveLoop(initPipe)
 
 	go func() {
 		ticker := time.NewTicker(5 * time.Second)
