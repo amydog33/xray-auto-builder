@@ -492,6 +492,11 @@ func (p *sePipe) writeSoftEtherFrames(ethFrames [][]byte) error {
 
 type seUDPAccel struct {
 	conn           net.Conn
+	connCtx        context.Context
+	serverDest     net.Destination
+	dialer         internet.Dialer
+	readyOnce      sync.Once
+	triedPorts     map[uint16]bool
 	version        uint32
 	plainText      bool
 	fastDetect     bool
@@ -516,6 +521,20 @@ type seUDPAccel struct {
 	txOut          [2300]byte
 }
 
+func (u *seUDPAccel) getConn() net.Conn {
+	u.writeMu.Lock()
+	c := u.conn
+	u.writeMu.Unlock()
+	return c
+}
+
+func (u *seUDPAccel) getServerPort() uint16 {
+	u.writeMu.Lock()
+	p := u.serverPort
+	u.writeMu.Unlock()
+	return p
+}
+
 func updateMaxUint64(dst *atomic.Uint64, val uint64) {
 	for {
 		cur := dst.Load()
@@ -534,8 +553,12 @@ func (u *seUDPAccel) close() {
 	}
 	if u.closed.CompareAndSwap(false, true) {
 		u.ready.Store(false)
-		if u.conn != nil {
-			_ = u.conn.Close()
+		u.writeMu.Lock()
+		c := u.conn
+		u.conn = nil
+		u.writeMu.Unlock()
+		if c != nil {
+			_ = c.Close()
 		}
 	}
 }
@@ -571,7 +594,7 @@ func (u *seUDPAccel) myTick() uint64 {
 }
 
 func (u *seUDPAccel) sendFrame(eth []byte) error {
-	if u == nil || u.closed.Load() || u.conn == nil || len(eth) > 2048 {
+	if u == nil || u.closed.Load() || len(eth) > 2048 {
 		return io.ErrClosedPipe
 	}
 
@@ -593,7 +616,7 @@ func (u *seUDPAccel) sendFrame(eth []byte) error {
 
 	u.writeMu.Lock()
 	defer u.writeMu.Unlock()
-	if u.closed.Load() {
+	if u.closed.Load() || u.conn == nil {
 		return io.ErrClosedPipe
 	}
 
@@ -2115,10 +2138,13 @@ func readSEPackResponse(br *bufio.Reader) (*sePack, error) {
 	return unmarshalSEPack(raw)
 }
 
-func buildSELoginPack(uniqueID, random []byte, enableUDP bool, cliKeyV1 [20]byte, cliKeyV2 [128]byte, cliPort uint32) []byte {
+func buildSELoginPack(uniqueID, random []byte, enableUDP bool, cliKeyV1 [20]byte, cliKeyV2 [128]byte, cliPort uint32, hubName string) []byte {
+	if hubName == "" {
+		hubName = "VPNGATE"
+	}
 	p := &sePack{}
 	p.addStr("method", "login")
-	p.addStr("hubname", "VPNGATE")
+	p.addStr("hubname", hubName)
 	p.addStr("username", "vpn")
 	p.addInt("authtype", 1)
 	sp := softEtherSecurePassword("vpn", "vpn", random)
@@ -2266,22 +2292,57 @@ func buildARPFrame(op uint16, srcMAC [6]byte, srcIP [4]byte, dstMAC [6]byte, dst
 	return f[:]
 }
 
-func (sess *sstpSession) startSEUDPAccel(connCtx context.Context, serverDest net.Destination, dialer internet.Dialer, u *seUDPAccel) error {
-	udpDest := net.UDPDestination(serverDest.Address, net.Port(u.serverPort))
-	udpConn, err := dialer.Dial(connCtx, udpDest)
-	if err != nil {
-		u.close()
-		return fmt.Errorf("UDP 拨号 %s 失败: %w", udpDest.String(), err)
+func parseSENatTPort(ka []byte) uint16 {
+	const sig = "NATT_MY_PORT"
+	idx := bytes.Index(ka, []byte(sig))
+	if idx < 0 {
+		return 0
 	}
-	trySetUDPBuffers(udpConn, 8*1024*1024)
-	u.conn = udpConn
+	tail := ka[idx+len(sig):]
+	if len(tail) < 2 {
+		return 0
+	}
+	// 4 字节大端 uint32 (0x00, 0x00, hi, lo)
+	if len(tail) >= 4 && tail[0] == 0 && tail[1] == 0 {
+		if p := binary.BigEndian.Uint16(tail[2:4]); p > 0 {
+			return p
+		}
+	}
+	// ASCII 十进制格式 (如 "NATT_MY_PORT40003" 或 "NATT_MY_PORT=40003")
+	hasSep := tail[0] == '=' || tail[0] == ':' || tail[0] == ' '
+	start := 0
+	if hasSep {
+		start = 1
+	}
+	end := start
+	for end < len(tail) && end-start < 5 && tail[end] >= '0' && tail[end] <= '9' {
+		end++
+	}
+	digits := end - start
+	if digits >= 1 {
+		terminated := end == len(tail) || tail[end] == 0 || tail[end] == ',' || tail[end] == ';' || tail[end] == ' ' || tail[end] == '\r' || tail[end] == '\n'
+		if hasSep || digits >= 4 || (digits >= 3 && terminated) {
+			if v, err := strconv.Atoi(string(tail[start:end])); err == nil && v > 0 && v <= 65535 {
+				return uint16(v)
+			}
+		}
+	}
+	// 2 字节大端 uint16
+	if p := binary.BigEndian.Uint16(tail[0:2]); p > 0 {
+		return p
+	}
+	return 0
+}
 
-	var readyOnce sync.Once
+func (sess *sstpSession) startSEUDPReadLoop(u *seUDPAccel, udpConn net.Conn) {
 	go func() {
 		defer func() {
-			u.close()
-			if sess.seUDPOnly && sess.markDead != nil {
-				sess.markDead()
+			_ = udpConn.Close()
+			if u.getConn() == udpConn {
+				u.close()
+				if sess.seUDPOnly && sess.markDead != nil {
+					sess.markDead()
+				}
 			}
 		}()
 		rxBuf := make([]byte, 4096)
@@ -2289,7 +2350,7 @@ func (sess *sstpSession) startSEUDPAccel(connCtx context.Context, serverDest net
 		for {
 			n, rErr := udpConn.Read(rxBuf)
 			if rErr != nil {
-				if u.closed.Load() || !isAlive(sess) || stderrors.Is(rErr, stdnet.ErrClosed) || stderrors.Is(rErr, io.EOF) {
+				if u.closed.Load() || !isAlive(sess) || u.getConn() != udpConn || stderrors.Is(rErr, stdnet.ErrClosed) || stderrors.Is(rErr, io.EOF) {
 					return
 				}
 				consecErr++
@@ -2308,21 +2369,97 @@ func (sess *sstpSession) startSEUDPAccel(connCtx context.Context, serverDest net
 			u.lastRxNano.Store(now)
 			sess.seLastRxNano.Store(now)
 			u.ready.Store(true)
-			readyOnce.Do(func() {
+			u.readyOnce.Do(func() {
 				go func() {
 					_ = u.sendFrame(nil)
 				}()
 				close(u.readyCh)
-				errors.LogInfo(context.Background(), fmt.Sprintf("[VPNGate-SSL-UDP] 原生 UDP 加速已激活 (%s) | 版本: V%d | 明文:%v | Fast:%v | UDP端口: %d", sess.seSlotKey, u.version, u.plainText, u.fastDetect, u.serverPort))
+				errors.LogInfo(context.Background(), fmt.Sprintf("[VPNGate-SSL-UDP] 原生 UDP 加速已激活 (%s) | 版本: V%d | 明文:%v | Fast:%v | UDP端口: %d", sess.seSlotKey, u.version, u.plainText, u.fastDetect, u.getServerPort()))
 			})
 			if len(eth) > 0 && compFlag == 0 && sess.seFrameHandler != nil {
 				sess.seFrameHandler(eth)
 			}
 		}
 	}()
+}
+
+func (sess *sstpSession) trySwitchSEUDPPort(newPort uint16) {
+	u := sess.seUDP
+	if u == nil || newPort == 0 || u.closed.Load() || !isAlive(sess) {
+		return
+	}
+	if u.ready.Load() && time.Now().UnixNano()-u.lastRxNano.Load() < int64(3*time.Second) {
+		return
+	}
+	u.writeMu.Lock()
+	if u.closed.Load() || u.serverPort == newPort || u.dialer == nil || u.connCtx == nil {
+		u.writeMu.Unlock()
+		return
+	}
+	if u.triedPorts == nil {
+		u.triedPorts = make(map[uint16]bool)
+	}
+	if u.triedPorts[newPort] {
+		u.writeMu.Unlock()
+		return
+	}
+	u.triedPorts[newPort] = true
+	oldPort := u.serverPort
+	ctx := u.connCtx
+	dest := u.serverDest
+	dialer := u.dialer
+	u.writeMu.Unlock()
 
 	go func() {
-		for i := 0; i < 45; i++ {
+		udpDest := net.UDPDestination(dest.Address, net.Port(newPort))
+		newConn, err := dialer.Dial(ctx, udpDest)
+		if err != nil {
+			errors.LogWarning(context.Background(), fmt.Sprintf("[VPNGate-SSL-UDP] NAT-T 切换 UDP 端口 %d->%d 拨号失败: %v", oldPort, newPort, err))
+			return
+		}
+		trySetUDPBuffers(newConn, 8*1024*1024)
+
+		u.writeMu.Lock()
+		if u.closed.Load() || !isAlive(sess) || (u.ready.Load() && time.Now().UnixNano()-u.lastRxNano.Load() < int64(3*time.Second)) {
+			u.writeMu.Unlock()
+			_ = newConn.Close()
+			return
+		}
+		oldConn := u.conn
+		u.conn = newConn
+		u.serverPort = newPort
+		u.writeMu.Unlock()
+
+		errors.LogInfo(context.Background(), fmt.Sprintf("[VPNGate-SSL-UDP] 收到 NAT-T 端口通告，切换 UDP 端口: %d -> %d (%s)", oldPort, newPort, sess.seSlotKey))
+		sess.startSEUDPReadLoop(u, newConn)
+		if oldConn != nil {
+			_ = oldConn.Close()
+		}
+		_ = u.sendFrame(nil)
+	}()
+}
+
+func (sess *sstpSession) startSEUDPAccel(connCtx context.Context, serverDest net.Destination, dialer internet.Dialer, u *seUDPAccel) error {
+	udpDest := net.UDPDestination(serverDest.Address, net.Port(u.serverPort))
+	udpConn, err := dialer.Dial(connCtx, udpDest)
+	if err != nil {
+		u.close()
+		return fmt.Errorf("UDP 拨号 %s 失败: %w", udpDest.String(), err)
+	}
+	trySetUDPBuffers(udpConn, 8*1024*1024)
+
+	u.writeMu.Lock()
+	u.conn = udpConn
+	u.connCtx = connCtx
+	u.serverDest = serverDest
+	u.dialer = dialer
+	u.triedPorts = map[uint16]bool{u.serverPort: true}
+	u.writeMu.Unlock()
+
+	sess.startSEUDPReadLoop(u, udpConn)
+
+	go func() {
+		for i := 0; i < 55; i++ {
 			if u.closed.Load() || !isAlive(sess) {
 				return
 			}
@@ -2396,8 +2533,18 @@ func (sess *sstpSession) runSEReceiveLoop(pipe *sePipe) {
 				return
 			}
 			if kaLen > 0 {
-				if _, err := io.CopyN(io.Discard, br, int64(kaLen)); err != nil {
-					return
+				if sess.seUDP != nil && kaLen <= 4096 {
+					kaBuf := rxBuf[:kaLen]
+					if _, err := io.ReadFull(br, kaBuf); err != nil {
+						return
+					}
+					if natPort := parseSENatTPort(kaBuf); natPort > 0 {
+						sess.trySwitchSEUDPPort(natPort)
+					}
+				} else {
+					if _, err := io.CopyN(io.Discard, br, int64(kaLen)); err != nil {
+						return
+					}
 				}
 			}
 			continue
@@ -2633,6 +2780,15 @@ func (sess *sstpSession) dialSoftEtherAdditionalPipe(serverDest net.Destination,
 }
 
 func dialSoftEtherNativeSession(serverDest net.Destination, dialer internet.Dialer, baseKey, slotKey string, knownPort net.Port, enableUDP bool) (*sstpSession, net.Port, error) {
+	sess, port, err := dialSoftEtherNativeSessionWithHub(serverDest, dialer, baseKey, slotKey, knownPort, enableUDP, "VPNGATE")
+	if err != nil && strings.Contains(err.Error(), "server error 8") {
+		errors.LogInfo(context.Background(), fmt.Sprintf("[VPNGate-SSL] %s 未找到 Hub VPNGATE，自动改用默认 Hub VPN 重试", serverDest.String()))
+		return dialSoftEtherNativeSessionWithHub(serverDest, dialer, baseKey, slotKey, port, enableUDP, "VPN")
+	}
+	return sess, port, err
+}
+
+func dialSoftEtherNativeSessionWithHub(serverDest net.Destination, dialer internet.Dialer, baseKey, slotKey string, knownPort net.Port, enableUDP bool, hubName string) (*sstpSession, net.Port, error) {
 	bgCtx := context.Background()
 	connCtx, connCancel := context.WithCancel(bgCtx)
 	var handshakeSucceeded atomic.Bool
@@ -2698,7 +2854,7 @@ func dialSoftEtherNativeSession(serverDest net.Destination, dialer internet.Dial
 	_, _ = rand.Read(portRand[:])
 	cliPort := 10000 + (binary.BigEndian.Uint32(portRand[:]) % 50000)
 
-	loginBytes := buildSELoginPack(uniqueID, randomBytes, enableUDP, cliKeyV1, cliKeyV2, cliPort)
+	loginBytes := buildSELoginPack(uniqueID, randomBytes, enableUDP, cliKeyV1, cliKeyV2, cliPort, hubName)
 
 	var welcomePack *sePack
 	err = RunWithWatchdog(rawConn, 7500*time.Millisecond, func() error {
@@ -2996,7 +3152,7 @@ func dialSoftEtherNativeSession(serverDest net.Destination, dialer internet.Dial
 								}
 								modeTag := fmt.Sprintf("SoftEther-SSL (QoS=1, maxConn=%d)", maxConns)
 								if udpAccel != nil {
-									modeTag = fmt.Sprintf("SoftEther-SSL+UDP加速V%d (UDP:%d)", udpAccel.version, udpAccel.serverPort)
+									modeTag = fmt.Sprintf("SoftEther-SSL+UDP加速V%d (UDP:%d)", udpAccel.version, udpAccel.getServerPort())
 								}
 								errors.LogInfo(bgCtx, fmt.Sprintf("[VPNGate] 隧道就绪 (%s) | 协议: %s | 端口: %d | IP: %s/%d", slotKey, modeTag, activePort, addr.String(), prefixLen))
 								ipReady <- dhcpLease{ip: addr, prefixLen: prefixLen}
