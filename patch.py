@@ -579,7 +579,7 @@ func (u *seUDPAccel) sendFrame(eth []byte) error {
 	padSize := 0
 	extra := 0
 	if !u.plainText {
-		if len(eth) < 1380 {
+		if len(eth) < 256 {
 			padSize = int((seq*31 + uint64(len(eth))) & 0x1F)
 		}
 		if u.version == 1 {
@@ -2809,7 +2809,7 @@ func dialSoftEtherNativeSession(serverDest net.Destination, dialer internet.Dial
 
 	mtu, mss := uint32(1360), uint16(1320)
 	if udpAccel != nil {
-		mtu, mss = 1280, 1240
+		mtu, mss = 1160, 1120
 	}
 	s, ep, err := newGVisorStack(mtu)
 	if err != nil {
@@ -3834,7 +3834,7 @@ func ovpnFastResolveIPv4(ctx context.Context, dialer internet.Dialer, sess *sstp
 
 		go func() {
 			select {
-			case <-time.After(250 * time.Millisecond):
+			case <-time.After(900 * time.Millisecond):
 			case <-probeCtx.Done():
 				resCh <- dnsRes{err: probeCtx.Err()}
 				return
