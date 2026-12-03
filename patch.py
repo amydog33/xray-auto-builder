@@ -1415,7 +1415,7 @@ func dialSlotSession(ctx context.Context, serverDest net.Destination, dialer int
 	ovpnCfg := getOrDefaultOVPNConfig(baseKey)
 
 	if ovpnCfg.mode == "tcp" {
-		sess, ovpnErr := dialOpenVPNSession(serverDest, dialer, baseKey, slotKey, ovpnCfg, false, 7*time.Second)
+		sess, ovpnErr := dialOpenVPNSession(serverDest, dialer, baseKey, slotKey, ovpnCfg, false, 12*time.Second)
 		if ovpnErr == nil {
 			ovpnProtoCache.Store(baseKey, "openvpn-tcp")
 			return sess, nil
@@ -1424,7 +1424,7 @@ func dialSlotSession(ctx context.Context, serverDest net.Destination, dialer int
 		return nil, ovpnErr
 	}
 	if ovpnCfg.mode == "udp" || pCached == "openvpn-udp" {
-		sess, ovpnErr := dialOpenVPNSession(serverDest, dialer, baseKey, slotKey, ovpnCfg, true, 7*time.Second)
+		sess, ovpnErr := dialOpenVPNSession(serverDest, dialer, baseKey, slotKey, ovpnCfg, true, 12*time.Second)
 		if ovpnErr == nil {
 			ovpnProtoCache.Store(baseKey, "openvpn-udp")
 			return sess, nil
