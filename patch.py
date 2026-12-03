@@ -3144,6 +3144,84 @@ func handleVPNGateFixedNode(ctx context.Context, serverDest net.Destination, tar
 		return fmt.Errorf("仅支持 IPv4 目标地址")
 	}
 
+	if targetDest.Network == net.Network_UDP {
+		uConn, err := gonet.DialUDP(sess.s, nil, &tcpip.FullAddress{
+			NIC:  1,
+			Addr: tcpip.AddrFromSlice(targetIP),
+			Port: uint16(targetDest.Port),
+		}, ipv4.ProtocolNumber)
+		if err != nil {
+			return err
+		}
+		defer uConn.Close()
+
+		downErrCh := make(chan error, 1)
+		upErrCh := make(chan error, 1)
+
+		go func() {
+			for {
+				_ = uConn.SetReadDeadline(time.Now().Add(60 * time.Second))
+				item := buf.New()
+				n, rErr := uConn.Read(item.Extend(buf.Size))
+				if n > 0 {
+					item.Resize(0, int32(n))
+					item.UDP = &targetDest
+					mb := buf.MultiBuffer{item}
+					if wErr := link.Writer.WriteMultiBuffer(mb); wErr != nil {
+						buf.ReleaseMulti(mb)
+						downErrCh <- wErr
+						return
+					}
+				} else {
+					item.Release()
+				}
+				if rErr != nil {
+					downErrCh <- rErr
+					return
+				}
+			}
+		}()
+
+		go func() {
+			for {
+				mb, rErr := link.Reader.ReadMultiBuffer()
+				if !mb.IsEmpty() {
+					var wErr error
+					for _, b := range mb {
+						_ = uConn.SetReadDeadline(time.Now().Add(60 * time.Second))
+						if _, err := uConn.Write(b.Bytes()); err != nil {
+							wErr = err
+							break
+						}
+					}
+					buf.ReleaseMulti(mb)
+					if wErr != nil {
+						upErrCh <- wErr
+						return
+					}
+				}
+				if rErr != nil {
+					upErrCh <- rErr
+					return
+				}
+			}
+		}()
+
+		select {
+		case err := <-downErrCh:
+			if err != nil && errors.Cause(err) != io.EOF {
+				return err
+			}
+		case err := <-upErrCh:
+			if err != nil && errors.Cause(err) != io.EOF {
+				return err
+			}
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+		return nil
+	}
+	
 	dialCtx, cancel := context.WithTimeout(ctx, 6500*time.Millisecond)
 	gConn, err := gonet.DialContextTCP(dialCtx, sess.s, tcpip.FullAddress{
 		NIC:  1,
