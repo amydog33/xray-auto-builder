@@ -2068,7 +2068,7 @@ func buildSELoginPack(uniqueID, random []byte, enableUDP bool, cliKeyV1 [20]byte
 	p.addInt("use_encrypt", 1)
 	p.addInt("use_compress", 0)
 	if enableUDP {
-		p.addInt("max_connection", 1)
+		p.addInt("max_connection", 4)
 		p.addInt("use_udp_acceleration", 1)
 		p.addInt("udp_acceleration_max_version", 2)
 		p.addInt("udp_acceleration_client_cookie", cliCookie)
