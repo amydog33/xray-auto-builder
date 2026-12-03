@@ -2067,16 +2067,16 @@ func buildSELoginPack(uniqueID, random []byte, enableUDP bool, cliKeyV1 [20]byte
 	p.addData("secure_password", sp[:])
 	p.addInt("use_encrypt", 1)
 	p.addInt("use_compress", 0)
+	p.addInt("max_connection", 4)
 	if enableUDP {
-		p.addInt("max_connection", 4)
 		p.addInt("use_udp_acceleration", 1)
 		p.addInt("udp_acceleration_max_version", 2)
+		p.addInt("udp_acceleration_use_encryption", 1)
+		p.addInt("udp_acceleration_client_ip", 0) // 0.0.0.0：通过 PackGetIp 校验，服务端自动取实际对端 IP
+		p.addInt("udp_acceleration_client_port", 10000+(cliCookie%50000))
 		p.addInt("udp_acceleration_client_cookie", cliCookie)
 		p.addData("udp_acceleration_client_key", cliKeyV1[:])
 		p.addData("udp_acceleration_client_key_v2", cliKeyV2[:])
-		p.addInt("udp_acceleration_client_port", 0)
-	} else {
-		p.addInt("max_connection", 4)
 	}
 	p.addInt("half_connection", 0)
 	p.addInt("qos", 1)
@@ -2687,6 +2687,17 @@ func dialSoftEtherNativeSession(serverDest net.Destination, dialer internet.Dial
 			}
 		}
 	}
+
+	if enableUDP && udpAccel == nil {
+		errors.LogWarning(bgCtx, fmt.Sprintf("[VPNGate-SSL-UDP] 服务端未下发 UDP 加速 (flag=%d, port=%d, ver=%d)，回落 TCP",
+			welcomePack.getInt("use_udp_acceleration"),
+			welcomePack.getInt("udp_acceleration_server_port"),
+			welcomePack.getInt("udp_acceleration_version")))
+		// 如果你希望“不支持 UDP 就直接报错，绝不回落 TCP”，把下面两行取消注释：
+		// _ = rawConn.Close()
+		// return nil, activePort, fmt.Errorf("服务端拒绝开启 UDP 加速")
+	}
+
 
 	mtu, mss := uint32(1360), uint16(1320)
 	if udpAccel != nil {
