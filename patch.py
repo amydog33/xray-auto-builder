@@ -496,10 +496,13 @@ type seUDPAccel struct {
 	serverKeyV1  [20]byte
 	aeadSend     cipher.AEAD
 	aeadRecv     cipher.AEAD
+	noncePrefix  [12]byte
+	txSeq        atomic.Uint64
 	startNano    int64
 	serverTick   atomic.Uint64
 	lastRxNano   atomic.Int64
 	ready        atomic.Bool
+	readyCh      chan struct{}
 	closed       atomic.Bool
 	writeMu      sync.Mutex
 	txPlain      [2200]byte
@@ -522,7 +525,18 @@ func (u *seUDPAccel) isReady() bool {
 	if u == nil || u.closed.Load() || !u.ready.Load() {
 		return false
 	}
-	return time.Now().UnixNano()-u.lastRxNano.Load() < int64(7*time.Second)
+	return time.Now().UnixNano()-u.lastRxNano.Load() < int64(15*time.Second)
+}
+
+func trySetUDPBuffers(conn net.Conn, bytes int) {
+	type bufSetter interface {
+		SetReadBuffer(int) error
+		SetWriteBuffer(int) error
+	}
+	if s, ok := conn.(bufSetter); ok {
+		_ = s.SetReadBuffer(bytes)
+		_ = s.SetWriteBuffer(bytes)
+	}
 }
 
 func (u *seUDPAccel) myTick() uint64 {
@@ -564,14 +578,17 @@ func (u *seUDPAccel) sendFrame(eth []byte) error {
 	}
 
 	var out []byte
+	seq := u.txSeq.Add(1)
 	if u.version == 2 && u.aeadSend != nil {
 		nonce := u.txOut[:12]
-		_, _ = rand.Read(nonce)
+		copy(nonce[:4], u.noncePrefix[:4])
 		nonce[0] |= 0x01
+		binary.BigEndian.PutUint64(nonce[4:12], seq)
 		out = u.aeadSend.Seal(u.txOut[:12], nonce, plain, nil)
 	} else {
 		iv := u.txOut[:20]
-		_, _ = rand.Read(iv)
+		copy(iv[:12], u.noncePrefix[:12])
+		binary.BigEndian.PutUint64(iv[12:20], seq)
 		var keyIn [40]byte
 		copy(keyIn[:20], u.clientKeyV1[:])
 		copy(keyIn[20:], iv)
@@ -665,6 +682,7 @@ type sstpSession struct {
 	sePipes          []*sePipe
 	seTxRR           atomic.Uint64
 	seUDP            *seUDPAccel
+	seUDPOnly        bool
 
 	dotMu   sync.Mutex
 	dotConn *tls.Conn
@@ -1165,16 +1183,17 @@ func (sess *sstpSession) writeFrame(data []byte) error {
 }
 
 func (sess *sstpSession) writeSoftEtherFrames(ethFrames [][]byte) error {
-	if sess.seUDP != nil && sess.seUDP.isReady() {
-		for i, f := range ethFrames {
+	if sess.seUDPOnly {
+		if sess.seUDP == nil || !sess.seUDP.isReady() {
+			return io.ErrClosedPipe
+		}
+		for _, f := range ethFrames {
 			if err := sess.seUDP.sendFrame(f); err != nil {
-				ethFrames = ethFrames[i:]
-				goto fallbackTCP
+				return err
 			}
 		}
 		return nil
 	}
-fallbackTCP:
 	p := sess.pickActiveSETxPipe()
 	if p == nil {
 		return io.ErrClosedPipe
@@ -1361,21 +1380,15 @@ func dialSlotSession(ctx context.Context, serverDest net.Destination, dialer int
 
 	if pCached == "softether-ssl" || pCached == "softether-ssl-udp" {
 		enableUDP := pCached == "softether-ssl-udp"
-		sess, hitPort, seErr := dialSoftEtherNativeSession(serverDest, dialer, baseKey, slotKey, 0, enableUDP)
+		sess, _, seErr := dialSoftEtherNativeSession(serverDest, dialer, baseKey, slotKey, 0, enableUDP)
 		if seErr == nil {
 			return sess, nil
 		}
-		errors.LogWarning(bgCtx, fmt.Sprintf("[VPNGate-SSL] %s 失败: %v", serverDest.String(), seErr))
-		if hitPort != 0 {
-			if sstpSess, sstpErr := dialMSSSTPSession(net.TCPDestination(serverDest.Address, hitPort), dialer, baseKey, slotKey); sstpErr == nil {
-				ovpnProtoCache.Store(baseKey, "ms-sstp")
-				return sstpSess, nil
-			}
-			if ovpnSess, ovpnErr := dialOpenVPNSession(serverDest, dialer, baseKey, slotKey, ovpnCfg, false, 5000*time.Millisecond); ovpnErr == nil {
-				ovpnProtoCache.Store(baseKey, "openvpn-tcp")
-				return ovpnSess, nil
-			}
+		tag := "VPNGate-SSL"
+		if enableUDP {
+			tag = "VPNGate-SSL-UDP"
 		}
+		errors.LogWarning(bgCtx, fmt.Sprintf("[%s] %s 失败（禁止回落）: %v", tag, serverDest.String(), seErr))
 		recordNodeFailureIfNeeded(baseKey, isBackground, seErr)
 		return nil, seErr
 	}
@@ -2206,19 +2219,24 @@ func buildARPFrame(op uint16, srcMAC [6]byte, srcIP [4]byte, dstMAC [6]byte, dst
 	return f[:]
 }
 
-func (sess *sstpSession) startSEUDPAccel(connCtx context.Context, serverDest net.Destination, dialer internet.Dialer, u *seUDPAccel) {
+func (sess *sstpSession) startSEUDPAccel(connCtx context.Context, serverDest net.Destination, dialer internet.Dialer, u *seUDPAccel) error {
 	udpDest := net.UDPDestination(serverDest.Address, net.Port(u.serverPort))
 	udpConn, err := dialer.Dial(connCtx, udpDest)
 	if err != nil {
-		errors.LogWarning(context.Background(), fmt.Sprintf("[VPNGate-SSL-UDP] 拨号 %s 失败，自动回落 TCP: %v", udpDest.String(), err))
 		u.close()
-		return
+		return fmt.Errorf("UDP 拨号 %s 失败: %w", udpDest.String(), err)
 	}
+	trySetUDPBuffers(udpConn, 4*1024*1024)
 	u.conn = udpConn
 
 	var readyOnce sync.Once
 	go func() {
-		defer u.close()
+		defer func() {
+			u.close()
+			if sess.seUDPOnly && sess.markDead != nil {
+				sess.markDead()
+			}
+		}()
 		rxBuf := make([]byte, 4096)
 		for {
 			n, rErr := udpConn.Read(rxBuf)
@@ -2235,6 +2253,7 @@ func (sess *sstpSession) startSEUDPAccel(connCtx context.Context, serverDest net
 			sess.seLastRxNano.Store(now)
 			u.ready.Store(true)
 			readyOnce.Do(func() {
+				close(u.readyCh)
 				errors.LogInfo(context.Background(), fmt.Sprintf("[VPNGate-SSL-UDP] 原生 UDP 加速已激活 (%s) | 版本: V%d | UDP端口: %d", sess.seSlotKey, u.version, u.serverPort))
 			})
 			if len(eth) > 0 && compFlag == 0 && sess.seFrameHandler != nil {
@@ -2244,14 +2263,17 @@ func (sess *sstpSession) startSEUDPAccel(connCtx context.Context, serverDest net
 	}()
 
 	go func() {
-		for i := 0; i < 3; i++ {
+		for i := 0; i < 15; i++ {
 			if u.closed.Load() || !isAlive(sess) {
 				return
 			}
+			if u.ready.Load() {
+				break
+			}
 			_ = u.sendFrame(nil)
-			time.Sleep(150 * time.Millisecond)
+			time.Sleep(120 * time.Millisecond)
 		}
-		ticker := time.NewTicker(1 * time.Second)
+		ticker := time.NewTicker(1500 * time.Millisecond)
 		defer ticker.Stop()
 		for {
 			select {
@@ -2261,13 +2283,25 @@ func (sess *sstpSession) startSEUDPAccel(connCtx context.Context, serverDest net
 				if u.closed.Load() {
 					return
 				}
+				if u.ready.Load() && time.Now().UnixNano()-u.lastRxNano.Load() > int64(15*time.Second) {
+					errors.LogWarning(context.Background(), fmt.Sprintf("[VPNGate-SSL-UDP] UDP 连续 15s 无响应，断开会话 (%s)", sess.seSlotKey))
+					u.close()
+					if sess.seUDPOnly && sess.markDead != nil {
+						sess.markDead()
+					}
+					return
+				}
 				if err := u.sendFrame(nil); err != nil {
 					u.close()
+					if sess.seUDPOnly && sess.markDead != nil {
+						sess.markDead()
+					}
 					return
 				}
 			}
 		}
 	}()
+	return nil
 }
 
 func (sess *sstpSession) runSEReceiveLoop(pipe *sePipe) {
@@ -2661,7 +2695,9 @@ func dialSoftEtherNativeSession(serverDest net.Destination, dialer internet.Dial
 				clientCookie: cliCookie,
 				clientKeyV1:  cliKeyV1,
 				startNano:    time.Now().UnixNano(),
+				readyCh:      make(chan struct{}),
 			}
+			_, _ = rand.Read(u.noncePrefix[:])
 			okKey := false
 			if ver == 2 {
 				srvKeyV2 := welcomePack.getData("udp_acceleration_server_key_v2")
@@ -2689,19 +2725,16 @@ func dialSoftEtherNativeSession(serverDest net.Destination, dialer internet.Dial
 	}
 
 	if enableUDP && udpAccel == nil {
-		errors.LogWarning(bgCtx, fmt.Sprintf("[VPNGate-SSL-UDP] 服务端未下发 UDP 加速 (flag=%d, port=%d, ver=%d)，回落 TCP",
+		_ = rawConn.Close()
+		return nil, activePort, fmt.Errorf("服务端未开启 UDP 加速 (flag=%d, port=%d, ver=%d)",
 			welcomePack.getInt("use_udp_acceleration"),
 			welcomePack.getInt("udp_acceleration_server_port"),
-			welcomePack.getInt("udp_acceleration_version")))
-		// 如果你希望“不支持 UDP 就直接报错，绝不回落 TCP”，把下面两行取消注释：
-		// _ = rawConn.Close()
-		// return nil, activePort, fmt.Errorf("服务端拒绝开启 UDP 加速")
+			welcomePack.getInt("udp_acceleration_version"))
 	}
-
 
 	mtu, mss := uint32(1360), uint16(1320)
 	if udpAccel != nil {
-		mtu, mss = 1180, 1140
+		mtu, mss = 1280, 1240
 	}
 	s, ep, err := newGVisorStack(mtu)
 	if err != nil {
@@ -2745,6 +2778,7 @@ func dialSoftEtherNativeSession(serverDest net.Destination, dialer internet.Dial
 		seHealCh:     make(chan struct{}, 4),
 		sePipes:      []*sePipe{initPipe},
 		seUDP:        udpAccel,
+		seUDPOnly:    enableUDP,
 	}
 	sess.gwMAC.Store(defaultGW)
 
@@ -2908,12 +2942,24 @@ func dialSoftEtherNativeSession(serverDest net.Destination, dialer internet.Dial
 		pkt.DecRef()
 	}
 
-	if udpAccel != nil {
-		go sess.startSEUDPAccel(connCtx, serverDest, dialer, udpAccel)
+	if enableUDP {
+		if err := sess.startSEUDPAccel(connCtx, serverDest, dialer, udpAccel); err != nil {
+			markDead()
+			return nil, activePort, fmt.Errorf("阶段[3.5-UDP]: %w", err)
+		}
+		select {
+		case <-udpAccel.readyCh:
+		case <-sess.dead:
+			markDead()
+			return nil, activePort, fmt.Errorf("阶段[3.5-UDP]: 等待 UDP 握手时会话断开")
+		case <-time.After(4500 * time.Millisecond):
+			markDead()
+			return nil, activePort, fmt.Errorf("阶段[3.5-UDP]: UDP 加速通道 4.5s 未收到服务端回包，拒绝回落 TCP")
+		}
 	}
 
 	discoverFrame := buildDHCPFrame(1, dhcpXid, myMAC, nil, nil)
-	_ = initPipe.writeSoftEtherFrames([][]byte{discoverFrame})
+	_ = sess.writeSoftEtherFrames([][]byte{discoverFrame})
 
 	go func() {
 		ticker := time.NewTicker(250 * time.Millisecond)
@@ -2926,7 +2972,7 @@ func dialSoftEtherNativeSession(serverDest net.Destination, dialer internet.Dial
 				if hasIP.Load() || offerReceived.Load() {
 					return
 				}
-				_ = initPipe.writeSoftEtherFrames([][]byte{discoverFrame})
+				_ = sess.writeSoftEtherFrames([][]byte{discoverFrame})
 			}
 		}
 	}()
@@ -3027,35 +3073,41 @@ func dialSoftEtherNativeSession(serverDest net.Destination, dialer internet.Dial
 				nBatch++
 			}
 
-			startIdx := 0
-			if sess.seUDP != nil && sess.seUDP.isReady() {
+			if sess.seUDPOnly {
+				if sess.seUDP == nil || !sess.seUDP.isReady() {
+					for i := 0; i < nBatch; i++ {
+						batch[i].DecRef()
+						batch[i] = nil
+					}
+					return
+				}
 				gw := sess.gwMAC.Load().([6]byte)
 				copy(udpEthBuf[0:6], gw[:])
 				for i := 0; i < nBatch; i++ {
 					p := batch[i]
+					batch[i] = nil
 					v := p.ToView()
 					ipData := v.AsSlice()
-					if 14+len(ipData) > len(udpEthBuf) {
-						v.Release()
-						break
+					if 14+len(ipData) <= len(udpEthBuf) {
+						clampIPv4TCPMSSInPlace(ipData, mss)
+						copy(udpEthBuf[14:], ipData)
+						if err := sess.seUDP.sendFrame(udpEthBuf[:14+len(ipData)]); err != nil {
+							v.Release()
+							p.DecRef()
+							for j := i + 1; j < nBatch; j++ {
+								batch[j].DecRef()
+								batch[j] = nil
+							}
+							return
+						}
 					}
-					clampIPv4TCPMSSInPlace(ipData, mss)
-					copy(udpEthBuf[14:], ipData)
-					err := sess.seUDP.sendFrame(udpEthBuf[:14+len(ipData)])
 					v.Release()
-					if err != nil {
-						break
-					}
 					p.DecRef()
-					batch[i] = nil
-					startIdx = i + 1
 				}
-				if startIdx == nBatch {
-					continue
-				}
+				continue
 			}
 
-			rem := batch[startIdx:nBatch]
+			rem := batch[:nBatch]
 			txPipes := sess.snapshotActiveSETxPipes(pipesBuf[:0])
 			nPipes := len(txPipes)
 			if nPipes == 0 {
