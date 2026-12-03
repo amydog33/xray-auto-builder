@@ -1403,10 +1403,10 @@ func dialSlotSession(ctx context.Context, serverDest net.Destination, dialer int
 
 	if !isBackground {
 		if failTime, ok := failCache.Load(baseKey); ok {
-			if time.Since(failTime.(time.Time)) < 6*time.Second {
-				return nil, fmt.Errorf("节点 %s 处于失败冷却中", baseKey)
-			}
-			failCache.Delete(baseKey)
+				if time.Since(failTime.(time.Time)) < 2*time.Second {
+						return nil, fmt.Errorf("节点 %s 处于失败冷却中", baseKey)
+				}
+				failCache.Delete(baseKey)
 		}
 	}
 
@@ -2781,6 +2781,10 @@ func (sess *sstpSession) dialSoftEtherAdditionalPipe(serverDest net.Destination,
 
 func dialSoftEtherNativeSession(serverDest net.Destination, dialer internet.Dialer, baseKey, slotKey string, knownPort net.Port, enableUDP bool) (*sstpSession, net.Port, error) {
 	sess, port, err := dialSoftEtherNativeSessionWithHub(serverDest, dialer, baseKey, slotKey, knownPort, enableUDP, "VPNGATE")
+	if err != nil && strings.Contains(err.Error(), "阶段[1-TLS]") && strings.Contains(err.Error(), "deadline exceeded") {
+		errors.LogInfo(context.Background(), fmt.Sprintf("[VPNGate-SSL] %s 首次 TLS 超时（可能受前置握手延迟影响），立即补拨重试 1 次", serverDest.String()))
+		sess, port, err = dialSoftEtherNativeSessionWithHub(serverDest, dialer, baseKey, slotKey, knownPort, enableUDP, "VPNGATE")
+	}
 	if err != nil && strings.Contains(err.Error(), "server error 8") {
 		errors.LogInfo(context.Background(), fmt.Sprintf("[VPNGate-SSL] %s 未找到 Hub VPNGATE，自动改用默认 Hub VPN 重试", serverDest.String()))
 		return dialSoftEtherNativeSessionWithHub(serverDest, dialer, baseKey, slotKey, port, enableUDP, "VPN")
@@ -4341,7 +4345,7 @@ func (c *ovpnControlConn) readerLoop() {
 }
 
 func (c *ovpnControlConn) arqRetransmitLoop() {
-	ticker := time.NewTicker(250 * time.Millisecond)
+	ticker := time.NewTicker(200 * time.Millisecond)
 	defer ticker.Stop()
 	for {
 		select {
@@ -4356,7 +4360,7 @@ func (c *ovpnControlConn) arqRetransmitLoop() {
 				return
 			}
 			for id := uint32(0); id <= c.outPktID; id++ {
-				if item, ok := c.unacked[id]; ok && now.Sub(item.lastSent) >= 250*time.Millisecond {
+				if item, ok := c.unacked[id]; ok && now.Sub(item.lastSent) >= 650*time.Millisecond {
 					item.lastSent = now
 					toResend = append(toResend, item.pkt)
 				}
@@ -4845,7 +4849,7 @@ func dialOpenVPNSessionCore(serverDest net.Destination, dialer internet.Dialer, 
 	defer stopPush()
 
 	go func() {
-		ticker := time.NewTicker(150 * time.Millisecond)
+		ticker := time.NewTicker(1200 * time.Millisecond)
 		defer ticker.Stop()
 		for {
 			select {
