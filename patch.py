@@ -54,6 +54,7 @@ if os.path.exists(tls_dir):
             r"\t\tc.verifiedChains, err = certs[0].Verify(opts)\n"
             r"\t\tif err != nil {\n"
             r"\t\t\tc.verifiedChains = [][]*x509.Certificate{certs}\n"
+            r"\t\t\terr = nil // [MASQUE-RPK] 放行自签名并兜底证书链\n"
             r"\t\t}\n"
             r"\t} else {\n"
             r"\t\tc.verifiedChains = [][]*x509.Certificate{}\n"
@@ -82,7 +83,7 @@ if os.path.exists(x509_verify):
         print("  ✔ [Go x509] Legacy Common Name 限制已解除")
 
 # =========================================================================
-# 2. 注入三段深度 TLS 记录层分片 (彻底切碎 workers.dev SNI 特征，幂等保护)
+# 2. 注入三段深度 TLS 记录层分片 (动态定位 SNI 中点，兼容后量子大 ClientHello)
 # =========================================================================
 xray_tls_dir = "transport/internet/tls"
 if not os.path.exists(xray_tls_dir):
@@ -101,12 +102,56 @@ type recordFragmentConn struct {
 \tfragmented bool
 }
 
+func findSNIMidOffset(b []byte, recLen int) int {
+\tend := 5 + recLen
+\tpos := 43 // 5(record) + 4(hs) + 2(ver) + 32(random)
+\tif pos >= end {
+\t\treturn 0
+\t}
+\tpos += 1 + int(b[pos]) // SessionID
+\tif pos+2 > end {
+\t\treturn 0
+\t}
+\tpos += 2 + (int(b[pos])<<8 | int(b[pos+1])) // CipherSuites
+\tif pos >= end {
+\t\treturn 0
+\t}
+\tpos += 1 + int(b[pos]) // Compression
+\tif pos+2 > end {
+\t\treturn 0
+\t}
+\textEnd := pos + 2 + (int(b[pos])<<8 | int(b[pos+1]))
+\tif extEnd > end {
+\t\textEnd = end
+\t}
+\tpos += 2
+\tfor pos+4 <= extEnd {
+\t\textType := int(b[pos])<<8 | int(b[pos+1])
+\t\textLen := int(b[pos+2])<<8 | int(b[pos+3])
+\t\tif pos+4+extLen > extEnd {
+\t\t\tbreak
+\t\t}
+\t\tif extType == 0x0000 && extLen > 5 {
+\t\t\tnameLen := int(b[pos+7])<<8 | int(b[pos+8])
+\t\t\tif nameLen > 1 && pos+9+nameLen <= extEnd {
+\t\t\t\treturn pos + 4 + nameLen/2
+\t\t\t}
+\t\t\treturn pos + 4 + (extLen-5)/2
+\t\t}
+\t\tpos += 4 + extLen
+\t}
+\treturn 0
+}
+
 func (f *recordFragmentConn) Write(b []byte) (int, error) {
 \tif !f.fragmented && len(b) > 160 && b[0] == 0x16 && b[1] == 0x03 && b[5] == 0x01 {
 \t\tf.fragmented = true
 \t\trecLen := int(b[3])<<8 | int(b[4])
 \t\tif len(b) >= 5+recLen && recLen > 140 {
 \t\t\tcuts := []int{40, 110, recLen}
+\t\t\tif sniMid := findSNIMidOffset(b, recLen); sniMid > 40 && sniMid < recLen {
+\t\t\t\tcuts = []int{40, sniMid, recLen}
+\t\t\t}
 \t\t\tprev := 0
 \t\t\tfor i, end := range cuts {
 \t\t\t\tchunkLen := end - prev
@@ -123,7 +168,9 @@ func (f *recordFragmentConn) Write(b []byte) (int, error) {
 \t\t\t\tprev = end
 \t\t\t}
 \t\t\tif len(b) > 5+recLen {
-\t\t\t\t_, _ = f.Conn.Write(b[5+recLen:])
+\t\t\t\tif _, err := f.Conn.Write(b[5+recLen:]); err != nil {
+\t\t\t\t\treturn 0, err
+\t\t\t\t}
 \t\t\t}
 \t\t\treturn len(b), nil
 \t\t}
@@ -140,7 +187,7 @@ func WrapRecordFragment(c net.Conn) net.Conn {
 """
 with open(record_frag_file, "w", encoding="utf-8") as f:
     f.write(record_frag_src)
-print("  ✔ [TLS Engine] 三段深度 SNI 分片模块已写入")
+print("  ✔ [TLS Engine] 三段动态 SNI 分片模块已写入")
 
 for root, _, files in os.walk(xray_tls_dir):
     for f in files:
@@ -168,7 +215,6 @@ for root, _, files in os.walk(xray_tls_dir):
             if content != orig:
                 with open(fpath, "w", encoding="utf-8") as file:
                     file.write(content)
-
 # =========================================================================
 # 3. 解除公网 80 端口无 TLS VLESS 限制 (幂等保护)
 # =========================================================================
@@ -216,7 +262,7 @@ elif already_patched_vless:
     print("  ✔ [VLESS Conf] 已解除 80 端口无 TLS 限制 (幂等跳过)")
 
 # =========================================================================
-# 4. gRPC BDP 4MB/16MB 窗口扩张与 Windows 512KB 高吞吐套接字优化
+# 4. gRPC BDP 4MB/16MB 窗口扩张
 # =========================================================================
 grpc_dial_file = "transport/internet/grpc/dial.go"
 if os.path.exists(grpc_dial_file):
@@ -241,29 +287,8 @@ if os.path.exists(grpc_dial_file):
             f.write(code)
         print("  ✔ [gRPC Turbo] 已成功植入 4MB/16MB HTTP/2 流控大窗口")
 
-sock_opt_file = "transport/internet/sockopt_windows.go"
-if os.path.exists(sock_opt_file):
-    with open(sock_opt_file, "r", encoding="utf-8") as f:
-        code = f.read()
-
-    turbo_buf_func = """
-// [TURBO-SOCK] 自动拉大 Windows 套接字系统读写缓冲并开启 TCP_NODELAY
-func applyTurboSocket(conn net.Conn) {
-\tif tcpConn, ok := conn.(*net.TCPConn); ok {
-\t\t_ = tcpConn.SetNoDelay(true)
-\t\t_ = tcpConn.SetReadBuffer(512 * 1024)
-\t\t_ = tcpConn.SetWriteBuffer(512 * 1024)
-\t}
-}
-"""
-    if "[TURBO-SOCK]" not in code:
-        code += turbo_buf_func
-        with open(sock_opt_file, "w", encoding="utf-8") as f:
-            f.write(code)
-        print("  ✔ [Socket Turbo] 注入 Windows 512KB 高吞吐套接字优化")
-
 # =========================================================================
-# 5. 动态提取变量注入 UDP 10091 HUD 广播钩子 (幂等保护)
+# 5. 动态提取变量注入 UDP 10091 HUD 单连接复用广播钩子 (幂等保护)
 # =========================================================================
 disp_path = "app/dispatcher/default.go"
 if os.path.exists(disp_path):
@@ -272,16 +297,37 @@ if os.path.exists(disp_path):
 
     if 'stdnet "net"' not in content:
         content = content.replace("import (", 'import (\n\tstdnet "net"', 1)
+    if '"sync"' not in content:
+        content = content.replace("import (", 'import (\n\t"sync"', 1)
 
     hud_func = """
+var (
+\thudOnce sync.Once
+\thudCh   chan string
+)
+
 func notifyHUD(tag string, dest string) {
-\tif dest != "" {
-\t\tgo func(msg string) {
-\t\t\tif conn, err := stdnet.Dial("udp", "127.0.0.1:10091"); err == nil {
-\t\t\t\tconn.Write([]byte(msg))
-\t\t\t\tconn.Close()
+\tif dest == "" {
+\t\treturn
+\t}
+\thudOnce.Do(func() {
+\t\thudCh = make(chan string, 256)
+\t\tgo func() {
+\t\t\tconn, err := stdnet.Dial("udp", "127.0.0.1:10091")
+\t\t\tif err != nil {
+\t\t\t\tfor range hudCh {
+\t\t\t\t}
+\t\t\t\treturn
 \t\t\t}
-\t\t}(tag + "|" + dest)
+\t\t\tdefer conn.Close()
+\t\t\tfor msg := range hudCh {
+\t\t\t\t_, _ = conn.Write([]byte(msg))
+\t\t\t}
+\t\t}()
+\t})
+\tselect {
+\tcase hudCh <- tag + "|" + dest:
+\tdefault:
 \t}
 }
 """
@@ -375,13 +421,14 @@ import (
 )
 
 type sePipe struct {
-	rawConn   net.Conn
-	tlsConn   *tls.Conn
-	br        *bufio.Reader
-	bw        *bufio.Writer
-	writeMu   sync.Mutex
-	direction uint32
-	closed    atomic.Bool
+	rawConn    net.Conn
+	tlsConn    *tls.Conn
+	br         *bufio.Reader
+	bw         *bufio.Writer
+	writeMu    sync.Mutex
+	direction  uint32
+	closed     atomic.Bool
+	lastRxNano atomic.Int64
 }
 
 func (p *sePipe) close() {
@@ -398,6 +445,10 @@ func (p *sePipe) writeFrame(data []byte) error {
 	}
 	p.writeMu.Lock()
 	defer p.writeMu.Unlock()
+	if p.tlsConn != nil {
+		_ = p.tlsConn.SetWriteDeadline(time.Now().Add(8 * time.Second))
+		defer p.tlsConn.SetWriteDeadline(time.Time{})
+	}
 	_, err := p.bw.Write(data)
 	if err == nil {
 		err = p.bw.Flush()
@@ -414,6 +465,10 @@ func (p *sePipe) writeSoftEtherFrames(ethFrames [][]byte) error {
 	}
 	p.writeMu.Lock()
 	defer p.writeMu.Unlock()
+	if p.tlsConn != nil {
+		_ = p.tlsConn.SetWriteDeadline(time.Now().Add(8 * time.Second))
+		defer p.tlsConn.SetWriteDeadline(time.Time{})
+	}
 	var hdr [4]byte
 	binary.BigEndian.PutUint32(hdr[:], uint32(len(ethFrames)))
 	if _, err := p.bw.Write(hdr[:]); err != nil {
@@ -447,6 +502,8 @@ type seUDPAccel struct {
 	ready        atomic.Bool
 	closed       atomic.Bool
 	writeMu      sync.Mutex
+	txPlain      [2200]byte
+	txOut        [2300]byte
 }
 
 func (u *seUDPAccel) close() {
@@ -477,7 +534,7 @@ func (u *seUDPAccel) myTick() uint64 {
 }
 
 func (u *seUDPAccel) sendFrame(eth []byte) error {
-	if u == nil || u.closed.Load() || u.conn == nil || len(eth) > 0xFFFF {
+	if u == nil || u.closed.Load() || u.conn == nil || len(eth) > 2048 {
 		return io.ErrClosedPipe
 	}
 	extra := 0
@@ -485,41 +542,49 @@ func (u *seUDPAccel) sendFrame(eth []byte) error {
 		extra = 20
 	}
 	plainLen := 23 + len(eth) + extra
-	plain := make([]byte, plainLen)
+	if plainLen > len(u.txPlain) {
+		return io.ErrShortBuffer
+	}
+
+	u.writeMu.Lock()
+	defer u.writeMu.Unlock()
+	if u.closed.Load() {
+		return io.ErrClosedPipe
+	}
+
+	plain := u.txPlain[:plainLen]
 	binary.BigEndian.PutUint32(plain[0:4], u.serverCookie)
 	binary.BigEndian.PutUint64(plain[4:12], u.myTick())
 	binary.BigEndian.PutUint64(plain[12:20], u.serverTick.Load())
 	binary.BigEndian.PutUint16(plain[20:22], uint16(len(eth)))
 	plain[22] = 0
 	copy(plain[23:23+len(eth)], eth)
+	if extra > 0 {
+		clear(plain[23+len(eth) : plainLen])
+	}
 
 	var out []byte
 	if u.version == 2 && u.aeadSend != nil {
-		var nonce [12]byte
-		_, _ = rand.Read(nonce[:])
+		nonce := u.txOut[:12]
+		_, _ = rand.Read(nonce)
 		nonce[0] |= 0x01
-		out = make([]byte, 12, 12+plainLen+16)
-		copy(out[:12], nonce[:])
-		out = u.aeadSend.Seal(out, nonce[:], plain, nil)
+		out = u.aeadSend.Seal(u.txOut[:12], nonce, plain, nil)
 	} else {
-		var iv [20]byte
-		_, _ = rand.Read(iv[:])
+		iv := u.txOut[:20]
+		_, _ = rand.Read(iv)
 		var keyIn [40]byte
 		copy(keyIn[:20], u.clientKeyV1[:])
-		copy(keyIn[20:], iv[:])
+		copy(keyIn[20:], iv)
 		rc4Key := softEtherSHA0(keyIn[:])
 		c, err := rc4.NewCipher(rc4Key[:])
 		if err != nil {
 			return err
 		}
-		out = make([]byte, 20+plainLen)
-		copy(out[:20], iv[:])
+		out = u.txOut[:20+plainLen]
 		c.XORKeyStream(out[20:], plain)
 	}
 
-	u.writeMu.Lock()
 	_, err := u.conn.Write(out)
-	u.writeMu.Unlock()
 	return err
 }
 
@@ -529,7 +594,7 @@ func (u *seUDPAccel) decryptPacket(pkt []byte) (uint64, byte, []byte, bool) {
 		if len(pkt) < 12+23+16 {
 			return 0, 0, nil, false
 		}
-		p, err := u.aeadRecv.Open(nil, pkt[:12], pkt[12:], nil)
+		p, err := u.aeadRecv.Open(pkt[12:12], pkt[:12], pkt[12:], nil)
 		if err != nil || len(p) < 23 {
 			return 0, 0, nil, false
 		}
@@ -546,8 +611,8 @@ func (u *seUDPAccel) decryptPacket(pkt []byte) (uint64, byte, []byte, bool) {
 		if err != nil {
 			return 0, 0, nil, false
 		}
-		plain = make([]byte, len(pkt)-20)
-		c.XORKeyStream(plain, pkt[20:])
+		plain = pkt[20:]
+		c.XORKeyStream(plain, plain)
 		verify := plain[len(plain)-20:]
 		for _, b := range verify {
 			if b != 0 {
@@ -739,10 +804,6 @@ var (
 	tlsSessionCache  = tls.NewLRUClientSessionCache(1024)
 	vgProbeSem       = make(chan struct{}, 24)
 	sessRR           atomic.Uint64
-
-	readBufPool = sync.Pool{
-		New: func() any { b := make([]byte, 65536); return &b },
-	}
 )
 
 func init() {
@@ -1030,12 +1091,16 @@ func dialTLSSerialCandidate(tunnelCtx context.Context, dialer internet.Dialer, s
 		err  error
 	}
 	resCh := make(chan dialRes, len(candidates))
-	var winOnce sync.Once
+	firstFailed := make(chan struct{})
+	var winOnce, failOnce sync.Once
 
-	launch := func(p net.Port, timeout time.Duration) {
+	launch := func(p net.Port, timeout time.Duration, isFirst bool) {
 		dest := net.TCPDestination(serverDest.Address, p)
 		raw, tc, err := dialTLSWatchdog(raceCtx, dialer, dest, sniHost, timeout)
 		if err != nil {
+			if isFirst {
+				failOnce.Do(func() { close(firstFailed) })
+			}
 			resCh <- dialRes{port: p, err: err}
 			return
 		}
@@ -1051,15 +1116,17 @@ func dialTLSSerialCandidate(tunnelCtx context.Context, dialer internet.Dialer, s
 		}
 	}
 
-	go launch(candidates[0], 6500*time.Millisecond)
+	go launch(candidates[0], 6500*time.Millisecond, true)
 
 	go func() {
 		select {
 		case <-time.After(2000 * time.Millisecond):
-			for _, p := range candidates[1:] {
-				go launch(p, 5500*time.Millisecond)
-			}
+		case <-firstFailed:
 		case <-raceCtx.Done():
+			return
+		}
+		for _, p := range candidates[1:] {
+			go launch(p, 5500*time.Millisecond, false)
 		}
 	}()
 
@@ -1086,6 +1153,10 @@ func getSlotMutex(slotKey string) *sync.Mutex {
 func (sess *sstpSession) writeFrame(data []byte) error {
 	sess.writeMu.Lock()
 	defer sess.writeMu.Unlock()
+	if sess.tlsConn != nil {
+		_ = sess.tlsConn.SetWriteDeadline(time.Now().Add(8 * time.Second))
+		defer sess.tlsConn.SetWriteDeadline(time.Time{})
+	}
 	_, err := sess.bw.Write(data)
 	if err == nil {
 		err = sess.bw.Flush()
@@ -1095,13 +1166,15 @@ func (sess *sstpSession) writeFrame(data []byte) error {
 
 func (sess *sstpSession) writeSoftEtherFrames(ethFrames [][]byte) error {
 	if sess.seUDP != nil && sess.seUDP.isReady() {
-		for _, f := range ethFrames {
+		for i, f := range ethFrames {
 			if err := sess.seUDP.sendFrame(f); err != nil {
-				break
+				ethFrames = ethFrames[i:]
+				goto fallbackTCP
 			}
 		}
 		return nil
 	}
+fallbackTCP:
 	p := sess.pickActiveSETxPipe()
 	if p == nil {
 		return io.ErrClosedPipe
@@ -1180,7 +1253,7 @@ func getOrCreateSSTPSession(ctx context.Context, serverDest net.Destination, tar
 	return sess, err
 }
 
-func newGVisorStack() (*stack.Stack, *channel.Endpoint, error) {
+func newGVisorStack(mtu uint32) (*stack.Stack, *channel.Endpoint, error) {
 	s := stack.New(stack.Options{
 		NetworkProtocols:   []stack.NetworkProtocolFactory{ipv4.NewProtocol},
 		TransportProtocols: []stack.TransportProtocolFactory{tcp.NewProtocol, udp.NewProtocol},
@@ -1205,7 +1278,7 @@ func newGVisorStack() (*stack.Stack, *channel.Endpoint, error) {
 	modOpt := tcpip.TCPModerateReceiveBufferOption(true)
 	_ = s.SetTransportProtocolOption(tcp.ProtocolNumber, &modOpt)
 
-	ep := channel.New(8192, 1420, "")
+	ep := channel.New(8192, mtu, "")
 	if tcpipErr := s.CreateNIC(1, ep); tcpipErr != nil {
 		s.Close()
 		return nil, nil, fmt.Errorf("gVisor NIC 创建失败: %v", tcpipErr)
@@ -1418,7 +1491,7 @@ func dialMSSSTPSessionWithHint(serverDest net.Destination, dialer internet.Diale
 		return nil, activePort, true, headerErr
 	}
 
-	s, ep, err := newGVisorStack()
+	s, ep, err := newGVisorStack(1360)
 	if err != nil {
 		_ = rawConn.Close()
 		return nil, activePort, false, err
@@ -1644,6 +1717,7 @@ func dialMSSSTPSessionWithHint(serverDest net.Destination, dialer internet.Diale
 			}
 			lastActiveNano.Store(time.Now().UnixNano())
 			sess.writeMu.Lock()
+			_ = tlsConn.SetWriteDeadline(time.Now().Add(8 * time.Second))
 			err := writeOnePacket(pkt)
 			for i := 0; i < 128 && err == nil; i++ {
 				nextPkt := ep.Read()
@@ -1655,6 +1729,7 @@ func dialMSSSTPSessionWithHint(serverDest net.Destination, dialer internet.Diale
 			if err == nil {
 				err = sess.bw.Flush()
 			}
+			_ = tlsConn.SetWriteDeadline(time.Time{})
 			sess.writeMu.Unlock()
 			if err != nil {
 				return
@@ -2206,7 +2281,9 @@ func (sess *sstpSession) runSEReceiveLoop(pipe *sePipe) {
 		if _, err := io.ReadFull(br, hdr[:]); err != nil {
 			return
 		}
-		sess.seLastRxNano.Store(time.Now().UnixNano())
+		now := time.Now().UnixNano()
+		sess.seLastRxNano.Store(now)
+		pipe.lastRxNano.Store(now)
 		numPkts := binary.BigEndian.Uint32(hdr[:])
 
 		if numPkts == 0xFFFFFFFF {
@@ -2277,6 +2354,9 @@ func (sess *sstpSession) runSEKeepaliveLoop(pipe *sePipe) {
 			return
 		case <-ticker.C:
 			if pipe.closed.Load() {
+				return
+			}
+			if (sess.seUDP == nil || !sess.seUDP.isReady()) && time.Now().UnixNano()-pipe.lastRxNano.Load() > int64(kaTimeout+10*time.Second) {
 				return
 			}
 			if err := pipe.writeFrame(kaFrame[:]); err != nil {
@@ -2427,6 +2507,7 @@ func (sess *sstpSession) dialSoftEtherAdditionalPipe(serverDest net.Destination,
 		bw:        bufio.NewWriterSize(tlsConn, 262144),
 		direction: dir,
 	}
+	pipe.lastRxNano.Store(time.Now().UnixNano())
 
 	if !isAlive(sess) {
 		pipe.close()
@@ -2607,7 +2688,11 @@ func dialSoftEtherNativeSession(serverDest net.Destination, dialer internet.Dial
 		}
 	}
 
-	s, ep, err := newGVisorStack()
+	mtu, mss := uint32(1360), uint16(1320)
+	if udpAccel != nil {
+		mtu, mss = 1180, 1140
+	}
+	s, ep, err := newGVisorStack(mtu)
 	if err != nil {
 		_ = rawConn.Close()
 		return nil, activePort, err
@@ -2621,6 +2706,7 @@ func dialSoftEtherNativeSession(serverDest net.Destination, dialer internet.Dial
 		defaultGW[i] = 0xff
 	}
 
+	nowNano := time.Now().UnixNano()
 	initPipe := &sePipe{
 		rawConn:   rawConn,
 		tlsConn:   tlsConn,
@@ -2628,6 +2714,7 @@ func dialSoftEtherNativeSession(serverDest net.Destination, dialer internet.Dial
 		bw:        bufio.NewWriterSize(tlsConn, 262144),
 		direction: 0,
 	}
+	initPipe.lastRxNano.Store(nowNano)
 
 	sess := &sstpSession{
 		s:            s,
@@ -2650,7 +2737,6 @@ func dialSoftEtherNativeSession(serverDest net.Destination, dialer internet.Dial
 	}
 	sess.gwMAC.Store(defaultGW)
 
-	nowNano := time.Now().UnixNano()
 	sess.seLastRxNano.Store(nowNano)
 	sess.seLastActiveNano.Store(nowNano)
 
@@ -2803,7 +2889,7 @@ func dialSoftEtherNativeSession(serverDest net.Destination, dialer internet.Dial
 		}
 
 		sess.seLastActiveNano.Store(time.Now().UnixNano())
-		clampIPv4TCPMSSInPlace(ipPkt, 1320)
+		clampIPv4TCPMSSInPlace(ipPkt, mss)
 		pkt := stack.NewPacketBuffer(stack.PacketBufferOptions{
 			Payload: buffer.MakeWithData(ipPkt),
 		})
@@ -2881,12 +2967,15 @@ func dialSoftEtherNativeSession(serverDest net.Destination, dialer internet.Dial
 			binary.BigEndian.PutUint32(countBuf[:], uint32(len(pkts)))
 
 			pipe.writeMu.Lock()
+			if pipe.tlsConn != nil {
+				_ = pipe.tlsConn.SetWriteDeadline(time.Now().Add(8 * time.Second))
+			}
 			_, wErr := pipe.bw.Write(countBuf[:])
 			for i, p := range pkts {
 				pkts[i] = nil
 				v := p.ToView()
 				ipData := v.AsSlice()
-				clampIPv4TCPMSSInPlace(ipData, 1320)
+				clampIPv4TCPMSSInPlace(ipData, mss)
 				binary.BigEndian.PutUint32(frameHdr[0:4], uint32(14+len(ipData)))
 				if wErr == nil {
 					_, wErr = pipe.bw.Write(frameHdr[:])
@@ -2899,6 +2988,9 @@ func dialSoftEtherNativeSession(serverDest net.Destination, dialer internet.Dial
 			}
 			if wErr == nil {
 				wErr = pipe.bw.Flush()
+			}
+			if pipe.tlsConn != nil {
+				_ = pipe.tlsConn.SetWriteDeadline(time.Time{})
 			}
 			pipe.writeMu.Unlock()
 
@@ -2936,7 +3028,7 @@ func dialSoftEtherNativeSession(serverDest net.Destination, dialer internet.Dial
 						v.Release()
 						break
 					}
-					clampIPv4TCPMSSInPlace(ipData, 1320)
+					clampIPv4TCPMSSInPlace(ipData, mss)
 					copy(udpEthBuf[14:], ipData)
 					err := sess.seUDP.sendFrame(udpEthBuf[:14+len(ipData)])
 					v.Release()
@@ -3057,29 +3149,19 @@ func handleVPNGateFixedNode(ctx context.Context, serverDest net.Destination, tar
 	upErrCh := make(chan error, 1)
 
 	go func() {
-		bp := readBufPool.Get().(*[]byte)
-		defer readBufPool.Put(bp)
-		b := *bp
 		for {
-			n, rErr := gConn.Read(b)
+			item := buf.New()
+			n, rErr := gConn.Read(item.Extend(buf.Size))
 			if n > 0 {
-				var mb buf.MultiBuffer
-				offset := 0
-				for offset < n {
-					chunk := n - offset
-					if chunk > buf.Size {
-						chunk = buf.Size
-					}
-					item := buf.New()
-					_, _ = item.Write(b[offset : offset+chunk])
-					mb = append(mb, item)
-					offset += chunk
-				}
+				item.Resize(0, int32(n))
+				mb := buf.MultiBuffer{item}
 				if wErr := link.Writer.WriteMultiBuffer(mb); wErr != nil {
 					buf.ReleaseMulti(mb)
 					downErrCh <- wErr
 					return
 				}
+			} else {
+				item.Release()
 			}
 			if rErr != nil {
 				downErrCh <- rErr
@@ -3162,7 +3244,7 @@ func handleVPNGateFixedNode(ctx context.Context, serverDest net.Destination, tar
         print("  ✔ [VPNGate 双模主引擎] 成功注入 (SoftEther UDP加速 V1/V2 + TCP 4管自愈)")
 
 # =========================================================================
-# 7. 注入 VPNGate OpenVPN 极速引擎 (250ms UDP ARQ + 长连接复用 DoT + 四路 DNS 竞速)
+# 7. 注入 VPNGate OpenVPN 极速引擎 (250ms UDP ARQ + 隧道优先 DNS + 动态 MTU/MSS)
 # =========================================================================
 if os.path.exists(socks_dir):
     ovpn_file = os.path.join(socks_dir, "vpngate_openvpn.go")
@@ -3419,7 +3501,7 @@ func queryTCP53OnStack(ctx context.Context, s *stack.Stack, dnsIP [4]byte, query
 	return parseDNSResponseIPv4(resp, txID)
 }
 
-// 持久复用 TLS 长连接的外层 DoT 查询：首查握手后后续全部域名 ~40ms 返回
+// 持久复用 TLS 长连接的外层 DoT 查询（锁内检查取消状态，避免做无用功）
 func queryPersistentOuterDoT(ctx context.Context, dialer internet.Dialer, sess *sstpSession, query []byte, txID uint16) ([]byte, uint32, error) {
 	if dialer == nil || sess == nil {
 		return nil, 0, fmt.Errorf("nil dialer or session")
@@ -3430,8 +3512,14 @@ func queryPersistentOuterDoT(ctx context.Context, dialer internet.Dialer, sess *
 
 	sess.dotMu.Lock()
 	defer sess.dotMu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return nil, 0, err
+	}
 
 	for attempt := 0; attempt < 2; attempt++ {
+		if err := ctx.Err(); err != nil {
+			return nil, 0, err
+		}
 		if sess.dotConn == nil {
 			rawConn, err := dialer.Dial(ctx, net.TCPDestination(net.ParseAddress("8.8.8.8"), 853))
 			if err != nil {
@@ -3525,8 +3613,14 @@ func ovpnFastResolveIPv4(ctx context.Context, dialer internet.Dialer, sess *sstp
 			}(srv)
 		}
 
-		// 0ms 立即并发复用长连接 DoT + 隧道内 TCP DNS
+		// 给隧道内网 UDP DNS 250ms 优先窗口，避免外层 WARP DoT 抢跑返回跨洋 CDN
 		go func() {
+			select {
+			case <-time.After(250 * time.Millisecond):
+			case <-probeCtx.Done():
+				resCh <- dnsRes{err: probeCtx.Err()}
+				return
+			}
 			resIP, ttl, qErr := queryPersistentOuterDoT(probeCtx, dialer, activeSess, query, txID)
 			resCh <- dnsRes{ip: resIP, ttl: ttl, err: qErr}
 		}()
@@ -3958,9 +4052,11 @@ func (c *ovpnControlConn) handleControlFrame(opcode byte, pkt []byte) {
 		return
 	}
 	if pos < len(pkt) {
-		payload := make([]byte, len(pkt)-pos)
-		copy(payload, pkt[pos:])
-		c.outOfOrder[remotePktID] = payload
+		if remotePktID == c.nextRecvID || len(c.outOfOrder) < 128 {
+			payload := make([]byte, len(pkt)-pos)
+			copy(payload, pkt[pos:])
+			c.outOfOrder[remotePktID] = payload
+		}
 	} else if remotePktID == c.nextRecvID {
 		c.nextRecvID++
 	}
@@ -4523,7 +4619,11 @@ func dialOpenVPNSessionCore(serverDest net.Destination, dialer internet.Dialer, 
 	hmacSendPool := sync.Pool{New: func() any { return hmac.New(newAuthHash, hmacSendKey) }}
 	hmacRecvPool := sync.Pool{New: func() any { return hmac.New(newAuthHash, hmacRecvKey) }}
 
-	s, ep, err := newGVisorStack()
+	mtu, mss := uint32(1360), uint16(1320)
+	if useUDP {
+		mtu, mss = 1180, 1140
+	}
+	s, ep, err := newGVisorStack(mtu)
 	if err != nil {
 		ctrl.Close()
 		return nil, err
@@ -4561,7 +4661,7 @@ func dialOpenVPNSessionCore(serverDest net.Destination, dialer internet.Dialer, 
 			}
 			ipPkt = ipPkt[:totLen]
 			lastActiveNano.Store(time.Now().UnixNano())
-			clampIPv4TCPMSSInPlace(ipPkt, 1320)
+			clampIPv4TCPMSSInPlace(ipPkt, mss)
 			pBuf := stack.NewPacketBuffer(stack.PacketBufferOptions{
 				Payload: buffer.MakeWithData(ipPkt),
 			})
@@ -4679,7 +4779,7 @@ func dialOpenVPNSessionCore(serverDest net.Destination, dialer internet.Dialer, 
 			ipSlice := out[plainStart+lzoByte : totalLen]
 			copy(ipSlice, payload)
 			if isIPPacket {
-				clampIPv4TCPMSSInPlace(ipSlice, 1320)
+				clampIPv4TCPMSSInPlace(ipSlice, mss)
 			}
 			sealed := sendAEAD.Seal(out[plainStart:plainStart], nonce[:], out[plainStart:totalLen], out[0:hdrLen])
 			copy(out[hdrLen:hdrLen+16], sealed[plainLen:plainLen+16])
@@ -4706,7 +4806,7 @@ func dialOpenVPNSessionCore(serverDest net.Destination, dialer internet.Dialer, 
 		ipSlice := plainSlice[4+lzoByte : rawPlainLen]
 		copy(ipSlice, payload)
 		if isIPPacket {
-			clampIPv4TCPMSSInPlace(ipSlice, 1320)
+			clampIPv4TCPMSSInPlace(ipSlice, mss)
 		}
 		for i := rawPlainLen; i < ctLen; i++ {
 			plainSlice[i] = byte(padLen)
@@ -4777,6 +4877,27 @@ func dialOpenVPNSessionCore(serverDest net.Destination, dialer internet.Dialer, 
 		}()
 		go func() {
 			defer sess.markDead()
+			defer func() {
+				hCh, lCh := highCh, lowCh
+				for hCh != nil || lCh != nil {
+					select {
+					case p, ok := <-hCh:
+						if !ok || p == nil {
+							hCh = nil
+						} else {
+							p.DecRef()
+						}
+					case p, ok := <-lCh:
+						if !ok || p == nil {
+							lCh = nil
+						} else {
+							p.DecRef()
+						}
+					default:
+						return
+					}
+				}
+			}()
 			for {
 				var firstPkt *stack.PacketBuffer
 				var ok bool
@@ -4896,7 +5017,7 @@ func dialOpenVPNSessionCore(serverDest net.Destination, dialer internet.Dialer, 
     with open(ovpn_file, "w", encoding="utf-8") as f:
         f.write(ovpn_src)
 
-    print("  ✔ [VPNGate OpenVPN 极速引擎] 成功注入 (250ms UDP ARQ + 持久复用 DoT + 四路 DNS 竞速)")
+    print("  ✔ [VPNGate OpenVPN 极速引擎] 成功注入 (250ms UDP ARQ + 隧道优先 DNS + 动态 MTU/MSS)")
 
     if os.system("go mod tidy") != 0:
         raise RuntimeError("❌ go mod tidy 执行失败！")
@@ -4918,7 +5039,7 @@ def patch_warp_suite(
     import subprocess
     import urllib.request
 
-    # 8.1 gVisor TCP 内核调优 (InitialCwnd=64 + Cubic 0.82)
+   # 8.1 gVisor TCP 内核调优 (InitialCwnd=64 + Cubic beta=0.82)
     if enable_gvisor:
         r_gv = subprocess.run(
             ["go", "list", "-m", "-f", "{{.Dir}}", "gvisor.dev/gvisor"],
@@ -4946,17 +5067,15 @@ def patch_warp_suite(
                 patched_cwnd += n1
 
                 if fname == "cubic.go":
-                    tc_code, n2 = re.subn(r"(?<![\d.])0\.[789]\d*\b", "0.82", tc_code)
-                    tc_code, n3 = re.subn(r"\*\s*[789]\s*/\s*10\b", "* 82 / 100", tc_code)
-                    patched_cc += n2 + n3
+                    tc_code, n2 = re.subn(r"(\bbeta\s*[:=]\s*)0\.\d+\b", r"\g<1>0.82", tc_code)
+                    patched_cc += n2
 
                 if tc_code != orig_tc:
                     with open(fpath, "w", encoding="utf-8", newline="\n") as f:
                         f.write(tc_code)
-            print(f"  ✔ [WARP/gVisor] InitialCwnd=64 ({patched_cwnd} 处)，Cubic 0.82 ({patched_cc} 处)")
+            print(f"  ✔ [WARP/gVisor] InitialCwnd=64 ({patched_cwnd} 处)，Cubic beta=0.82 ({patched_cc} 处)")
         else:
             print("  ⚠ [WARP/gVisor] 未找到 gVisor 源码目录，跳过 TCP 调优")
-
     # 8.2 合入上游 PR #7372 (Fix noise after udphop，幂等保护)
     if enable_pr7372 and os.path.exists("transport/internet/finalmask/udphop"):
         pr_url = "https://github.com/XTLS/Xray-core/pull/7372.patch"
