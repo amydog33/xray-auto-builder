@@ -396,6 +396,7 @@ import (
 	"fmt"
 	"io"
 	"math/bits"
+	stdnet "net"
 	"net/http"
 	"strconv"
 	"strings"
@@ -543,9 +544,9 @@ func (u *seUDPAccel) isReady() bool {
 	if u == nil || u.closed.Load() || !u.ready.Load() {
 		return false
 	}
-	limit := 20 * time.Second
+	limit := 15 * time.Second
 	if u.fastDetect {
-		limit = 12 * time.Second
+		limit = 10 * time.Second
 	}
 	return time.Now().UnixNano()-u.lastRxNano.Load() < int64(limit)
 }
@@ -578,7 +579,6 @@ func (u *seUDPAccel) sendFrame(eth []byte) error {
 	padSize := 0
 	extra := 0
 	if !u.plainText {
-		// 对齐官方 UdpAccelSend：附加 0~31 字节零填充，防止 KeepAlive 固定包长特征
 		if len(eth) < 1380 {
 			padSize = int((seq*31 + uint64(len(eth))) & 0x1F)
 		}
@@ -624,7 +624,6 @@ func (u *seUDPAccel) sendFrame(eth []byte) error {
 		var keyIn [40]byte
 		copy(keyIn[:20], u.clientKeyV1[:])
 		copy(keyIn[20:], iv)
-		// 对齐官方 UdpAccelCalcKeyV1：使用标准 SHA-1(MyKey || IV)
 		rc4Key := sha1.Sum(keyIn[:])
 		c, err := rc4.NewCipher(rc4Key[:])
 		if err != nil {
@@ -689,7 +688,6 @@ func (u *seUDPAccel) decryptPacket(pkt []byte) (uint64, byte, []byte, bool) {
 		return 0, 0, nil, false
 	}
 
-	// 对齐官方 30 秒接收窗口防重放检查
 	prevSrvTick := u.serverTick.Load()
 	if srvTick < prevSrvTick && (prevSrvTick-srvTick) >= 30000 {
 		return 0, 0, nil, false
@@ -2291,10 +2289,9 @@ func (sess *sstpSession) startSEUDPAccel(connCtx context.Context, serverDest net
 		for {
 			n, rErr := udpConn.Read(rxBuf)
 			if rErr != nil {
-				if u.closed.Load() || !isAlive(sess) || stderrors.Is(rErr, net.ErrClosed) || stderrors.Is(rErr, io.EOF) {
+				if u.closed.Load() || !isAlive(sess) || stderrors.Is(rErr, stdnet.ErrClosed) || stderrors.Is(rErr, io.EOF) {
 					return
 				}
-				// 容忍 Windows/NAT 建连初期的瞬时 ICMP/UDP 错误，避免首包误杀
 				consecErr++
 				if consecErr > 15 {
 					return
@@ -2312,7 +2309,6 @@ func (sess *sstpSession) startSEUDPAccel(connCtx context.Context, serverDest net
 			sess.seLastRxNano.Store(now)
 			u.ready.Store(true)
 			readyOnce.Do(func() {
-				// 收到服务端首个合法回包后立刻回显 serverTick，加速服务端进入 UDP 稳定态
 				go func() {
 					_ = u.sendFrame(nil)
 				}()
@@ -2337,11 +2333,11 @@ func (sess *sstpSession) startSEUDPAccel(connCtx context.Context, serverDest net
 			time.Sleep(150 * time.Millisecond)
 		}
 
-		kaInterval := 1000 * time.Millisecond
-		kaTimeout := 20 * time.Second
+		kaInterval := 600 * time.Millisecond
+		kaTimeout := 15 * time.Second
 		if u.fastDetect {
 			kaInterval = 500 * time.Millisecond
-			kaTimeout = 12 * time.Second
+			kaTimeout = 10 * time.Second
 		}
 
 		ticker := time.NewTicker(kaInterval)
@@ -2356,48 +2352,6 @@ func (sess *sstpSession) startSEUDPAccel(connCtx context.Context, serverDest net
 				}
 				if u.ready.Load() && time.Now().UnixNano()-u.lastRxNano.Load() > int64(kaTimeout) {
 					errors.LogWarning(context.Background(), fmt.Sprintf("[VPNGate-SSL-UDP] UDP 连续 %v 无响应，断开会话 (%s)", kaTimeout, sess.seSlotKey))
-					u.close()
-					if sess.seUDPOnly && sess.markDead != nil {
-						sess.markDead()
-					}
-					return
-				}
-				if err := u.sendFrame(nil); err != nil {
-					u.close()
-					if sess.seUDPOnly && sess.markDead != nil {
-						sess.markDead()
-					}
-					return
-				}
-			}
-		}
-	}()
-	return nil
-}
-
-	go func() {
-		for i := 0; i < 20; i++ {
-			if u.closed.Load() || !isAlive(sess) {
-				return
-			}
-			if u.ready.Load() {
-				break
-			}
-			_ = u.sendFrame(nil)
-			time.Sleep(100 * time.Millisecond)
-		}
-		ticker := time.NewTicker(1200 * time.Millisecond)
-		defer ticker.Stop()
-		for {
-			select {
-			case <-sess.dead:
-				return
-			case <-ticker.C:
-				if u.closed.Load() {
-					return
-				}
-				if u.ready.Load() && time.Now().UnixNano()-u.lastRxNano.Load() > int64(25*time.Second) {
-					errors.LogWarning(context.Background(), fmt.Sprintf("[VPNGate-SSL-UDP] UDP 连续 25s 无响应，断开会话 (%s)", sess.seSlotKey))
 					u.close()
 					if sess.seUDPOnly && sess.markDead != nil {
 						sess.markDead()
@@ -2832,7 +2786,6 @@ func dialSoftEtherNativeSession(serverDest net.Destination, dialer internet.Dial
 		if plainText {
 			okKey = true
 		} else if ver >= 2 && len(srvKeyV2) >= 32 {
-			// 对齐官方 UdpAccelInitClient：V2 密钥缓冲为 128 字节，ChaCha20-Poly1305 取前 32 字节
 			aSend, e1 := chacha20poly1305.New(cliKeyV2[:32])
 			aRecv, e2 := chacha20poly1305.New(srvKeyV2[:32])
 			if e1 == nil && e2 == nil {
@@ -2842,7 +2795,6 @@ func dialSoftEtherNativeSession(serverDest net.Destination, dialer internet.Dial
 				okKey = true
 			}
 		} else if len(srvKeyV1) == 20 {
-			// V2 缺失完整密钥但服务端提供了合法 V1 密钥时，仍在纯 UDP 加速内兼容 V1（严禁回落 TCP）
 			u.version = 1
 			copy(u.serverKeyV1[:], srvKeyV1)
 			okKey = true
