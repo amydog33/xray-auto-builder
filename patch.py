@@ -215,6 +215,7 @@ for root, _, files in os.walk(xray_tls_dir):
             if content != orig:
                 with open(fpath, "w", encoding="utf-8") as file:
                     file.write(content)
+
 # =========================================================================
 # 3. 解除公网 80 端口无 TLS VLESS 限制 (幂等保护)
 # =========================================================================
@@ -372,7 +373,8 @@ func notifyHUD(tag string, dest string) {
         print("  ✔ [HUD] 广播钩子已存在 (幂等跳过)")
 
 # =========================================================================
-# 6. 注入 VPNGate 双模主引擎 (SoftEther 原生 UDP 加速 V1/V2 + TCP 直拉4管无主自愈 + gVisor Cubic)
+# 6. 注入 VPNGate 严格协议隔离主引擎
+#    (SSL-UDP 仅走 UDP 且禁回落 TCP；纯 SSL 仅走 TCP；UDP/TCP 业务严格隔离)
 # =========================================================================
 socks_dir = "proxy/socks"
 if os.path.exists(socks_dir):
@@ -525,7 +527,7 @@ func (u *seUDPAccel) isReady() bool {
 	if u == nil || u.closed.Load() || !u.ready.Load() {
 		return false
 	}
-	return time.Now().UnixNano()-u.lastRxNano.Load() < int64(15*time.Second)
+	return time.Now().UnixNano()-u.lastRxNano.Load() < int64(25*time.Second)
 }
 
 func trySetUDPBuffers(conn net.Conn, bytes int) {
@@ -1221,10 +1223,15 @@ func getOrCreateSSTPSession(ctx context.Context, serverDest net.Destination, tar
 	s1 := getAliveSlot(baseKey + "#1")
 
 	if s0 != nil && s0.isSoftEther {
-		if !isProbeTestDomain(targetDest) {
-			s0.ensureSEElasticManager(serverDest, dialer)
+		if s0.seUDPOnly && (s0.seUDP == nil || !s0.seUDP.isReady()) {
+			s0.markDead()
+			s0 = nil
+		} else {
+			if !isProbeTestDomain(targetDest) {
+				s0.ensureSEElasticManager(serverDest, dialer)
+			}
+			return s0, nil
 		}
-		return s0, nil
 	}
 
 	if s0 != nil && s1 != nil {
@@ -1365,12 +1372,6 @@ func dialSlotSession(ctx context.Context, serverDest net.Destination, dialer int
 		if ovpnErr == nil {
 			ovpnProtoCache.Store(baseKey, "openvpn-tcp")
 			return sess, nil
-		}
-		if ovpnCfg.udpPort > 0 {
-			if udpSess, udpErr := dialOpenVPNSession(serverDest, dialer, baseKey, slotKey, ovpnCfg, true, 6*time.Second); udpErr == nil {
-				ovpnProtoCache.Store(baseKey, "openvpn-udp")
-				return udpSess, nil
-			}
 		}
 		if isDedicatedOVPNPort {
 			recordNodeFailureIfNeeded(baseKey, isBackground, ovpnErr)
@@ -2080,16 +2081,19 @@ func buildSELoginPack(uniqueID, random []byte, enableUDP bool, cliKeyV1 [20]byte
 	p.addData("secure_password", sp[:])
 	p.addInt("use_encrypt", 1)
 	p.addInt("use_compress", 0)
-	p.addInt("max_connection", 4)
 	if enableUDP {
+		p.addInt("max_connection", 1)
 		p.addInt("use_udp_acceleration", 1)
 		p.addInt("udp_acceleration_max_version", 2)
 		p.addInt("udp_acceleration_use_encryption", 1)
-		p.addInt("udp_acceleration_client_ip", 0) // 0.0.0.0：通过 PackGetIp 校验，服务端自动取实际对端 IP
+		p.addInt("udp_acceleration_client_ip", 0)
 		p.addInt("udp_acceleration_client_port", 10000+(cliCookie%50000))
 		p.addInt("udp_acceleration_client_cookie", cliCookie)
 		p.addData("udp_acceleration_client_key", cliKeyV1[:])
 		p.addData("udp_acceleration_client_key_v2", cliKeyV2[:])
+	} else {
+		p.addInt("max_connection", 4)
+		p.addInt("use_udp_acceleration", 0)
 	}
 	p.addInt("half_connection", 0)
 	p.addInt("qos", 1)
@@ -2226,7 +2230,7 @@ func (sess *sstpSession) startSEUDPAccel(connCtx context.Context, serverDest net
 		u.close()
 		return fmt.Errorf("UDP 拨号 %s 失败: %w", udpDest.String(), err)
 	}
-	trySetUDPBuffers(udpConn, 4*1024*1024)
+	trySetUDPBuffers(udpConn, 8*1024*1024)
 	u.conn = udpConn
 
 	var readyOnce sync.Once
@@ -2263,7 +2267,7 @@ func (sess *sstpSession) startSEUDPAccel(connCtx context.Context, serverDest net
 	}()
 
 	go func() {
-		for i := 0; i < 15; i++ {
+		for i := 0; i < 20; i++ {
 			if u.closed.Load() || !isAlive(sess) {
 				return
 			}
@@ -2271,9 +2275,9 @@ func (sess *sstpSession) startSEUDPAccel(connCtx context.Context, serverDest net
 				break
 			}
 			_ = u.sendFrame(nil)
-			time.Sleep(120 * time.Millisecond)
+			time.Sleep(100 * time.Millisecond)
 		}
-		ticker := time.NewTicker(1500 * time.Millisecond)
+		ticker := time.NewTicker(1200 * time.Millisecond)
 		defer ticker.Stop()
 		for {
 			select {
@@ -2283,8 +2287,8 @@ func (sess *sstpSession) startSEUDPAccel(connCtx context.Context, serverDest net
 				if u.closed.Load() {
 					return
 				}
-				if u.ready.Load() && time.Now().UnixNano()-u.lastRxNano.Load() > int64(15*time.Second) {
-					errors.LogWarning(context.Background(), fmt.Sprintf("[VPNGate-SSL-UDP] UDP 连续 15s 无响应，断开会话 (%s)", sess.seSlotKey))
+				if u.ready.Load() && time.Now().UnixNano()-u.lastRxNano.Load() > int64(25*time.Second) {
+					errors.LogWarning(context.Background(), fmt.Sprintf("[VPNGate-SSL-UDP] UDP 连续 25s 无响应，断开会话 (%s)", sess.seSlotKey))
 					u.close()
 					if sess.seUDPOnly && sess.markDead != nil {
 						sess.markDead()
@@ -2401,7 +2405,7 @@ func (sess *sstpSession) runSEKeepaliveLoop(pipe *sePipe) {
 }
 
 func (sess *sstpSession) ensureSEElasticManager(serverDest net.Destination, dialer internet.Dialer) {
-	if !sess.isSoftEther || len(sess.seSessionKey) != 20 || sess.seMaxConns <= 1 || sess.seUDP != nil {
+	if !sess.isSoftEther || len(sess.seSessionKey) != 20 || sess.seMaxConns <= 1 || sess.seUDP != nil || sess.seUDPOnly {
 		return
 	}
 	sess.seMgrOnce.Do(func() {
@@ -2680,56 +2684,59 @@ func dialSoftEtherNativeSession(serverDest net.Destination, dialer internet.Dial
 	}
 
 	var udpAccel *seUDPAccel
-	if enableUDP && welcomePack.getInt("use_udp_acceleration") != 0 {
+	if enableUDP {
+		if welcomePack.getInt("use_udp_acceleration") == 0 {
+			_ = rawConn.Close()
+			return nil, activePort, fmt.Errorf("服务端未开启 UDP 加速 (flag=0, port=%d, ver=%d)",
+				welcomePack.getInt("udp_acceleration_server_port"),
+				welcomePack.getInt("udp_acceleration_version"))
+		}
 		srvPort := welcomePack.getInt("udp_acceleration_server_port")
 		srvCookie := welcomePack.getInt("udp_acceleration_server_cookie")
 		ver := welcomePack.getInt("udp_acceleration_version")
 		if ver == 0 {
 			ver = 1
 		}
-		if srvPort > 0 && srvPort <= 65535 && srvCookie != 0 {
-			u := &seUDPAccel{
-				version:      ver,
-				serverPort:   uint16(srvPort),
-				serverCookie: srvCookie,
-				clientCookie: cliCookie,
-				clientKeyV1:  cliKeyV1,
-				startNano:    time.Now().UnixNano(),
-				readyCh:      make(chan struct{}),
-			}
-			_, _ = rand.Read(u.noncePrefix[:])
-			okKey := false
-			if ver == 2 {
-				srvKeyV2 := welcomePack.getData("udp_acceleration_server_key_v2")
-				if len(srvKeyV2) == 32 {
-					aSend, e1 := chacha20poly1305.New(cliKeyV2[:])
-					aRecv, e2 := chacha20poly1305.New(srvKeyV2)
-					if e1 == nil && e2 == nil {
-						u.aeadSend = aSend
-						u.aeadRecv = aRecv
-						okKey = true
-					}
-				}
-			} else {
-				srvKeyV1 := welcomePack.getData("udp_acceleration_server_key")
-				if len(srvKeyV1) == 20 {
-					copy(u.serverKeyV1[:], srvKeyV1)
+		if srvPort == 0 || srvPort > 65535 || srvCookie == 0 {
+			_ = rawConn.Close()
+			return nil, activePort, fmt.Errorf("UDP 加速参数无效 (flag=%d, port=%d, ver=%d, cookie=%d)",
+				welcomePack.getInt("use_udp_acceleration"), srvPort, ver, srvCookie)
+		}
+		u := &seUDPAccel{
+			version:      ver,
+			serverPort:   uint16(srvPort),
+			serverCookie: srvCookie,
+			clientCookie: cliCookie,
+			clientKeyV1:  cliKeyV1,
+			startNano:    time.Now().UnixNano(),
+			readyCh:      make(chan struct{}),
+		}
+		_, _ = rand.Read(u.noncePrefix[:])
+		okKey := false
+		if ver == 2 {
+			srvKeyV2 := welcomePack.getData("udp_acceleration_server_key_v2")
+			if len(srvKeyV2) == 32 {
+				aSend, e1 := chacha20poly1305.New(cliKeyV2[:])
+				aRecv, e2 := chacha20poly1305.New(srvKeyV2)
+				if e1 == nil && e2 == nil {
+					u.aeadSend = aSend
+					u.aeadRecv = aRecv
 					okKey = true
 				}
 			}
-			if okKey {
-				udpAccel = u
-				maxConns = 1
+		} else {
+			srvKeyV1 := welcomePack.getData("udp_acceleration_server_key")
+			if len(srvKeyV1) == 20 {
+				copy(u.serverKeyV1[:], srvKeyV1)
+				okKey = true
 			}
 		}
-	}
-
-	if enableUDP && udpAccel == nil {
-		_ = rawConn.Close()
-		return nil, activePort, fmt.Errorf("服务端未开启 UDP 加速 (flag=%d, port=%d, ver=%d)",
-			welcomePack.getInt("use_udp_acceleration"),
-			welcomePack.getInt("udp_acceleration_server_port"),
-			welcomePack.getInt("udp_acceleration_version"))
+		if !okKey {
+			_ = rawConn.Close()
+			return nil, activePort, fmt.Errorf("UDP 加速密钥无效 (ver=%d)", ver)
+		}
+		udpAccel = u
+		maxConns = 1
 	}
 
 	mtu, mss := uint32(1360), uint16(1320)
@@ -2952,9 +2959,9 @@ func dialSoftEtherNativeSession(serverDest net.Destination, dialer internet.Dial
 		case <-sess.dead:
 			markDead()
 			return nil, activePort, fmt.Errorf("阶段[3.5-UDP]: 等待 UDP 握手时会话断开")
-		case <-time.After(4500 * time.Millisecond):
+		case <-time.After(8000 * time.Millisecond):
 			markDead()
-			return nil, activePort, fmt.Errorf("阶段[3.5-UDP]: UDP 加速通道 4.5s 未收到服务端回包，拒绝回落 TCP")
+			return nil, activePort, fmt.Errorf("阶段[3.5-UDP]: UDP 加速通道 8.0s 未收到服务端回包，拒绝回落 TCP")
 		}
 	}
 
@@ -3273,7 +3280,11 @@ func handleVPNGateFixedNode(ctx context.Context, serverDest net.Destination, tar
 		}
 		return nil
 	}
-	
+
+	if targetDest.Network != net.Network_TCP {
+		return fmt.Errorf("不支持的目标传输协议: %v", targetDest.Network)
+	}
+
 	dialCtx, cancel := context.WithTimeout(ctx, 6500*time.Millisecond)
 	gConn, err := gonet.DialContextTCP(dialCtx, sess.s, tcpip.FullAddress{
 		NIC:  1,
@@ -3382,10 +3393,10 @@ func handleVPNGateFixedNode(ctx context.Context, serverDest net.Destination, tar
             raise RuntimeError("❌ 未能在 proxy/socks/client.go 的 Process 函数中匹配到 server 变量赋值行！")
         with open(client_go, "w", encoding="utf-8") as f:
             f.write(new_code)
-        print("  ✔ [VPNGate 双模主引擎] 成功注入 (SoftEther UDP加速 V1/V2 + TCP 4管自愈)")
+        print("  ✔ [VPNGate 严格协议隔离主引擎] 成功注入")
 
 # =========================================================================
-# 7. 注入 VPNGate OpenVPN 极速引擎 (250ms UDP ARQ + 隧道优先 DNS + 动态 MTU/MSS)
+# 7. 注入 VPNGate OpenVPN 严格协议引擎 (250ms UDP ARQ + 隧道优先 DNS + 动态 MTU/MSS)
 # =========================================================================
 if os.path.exists(socks_dir):
     ovpn_file = os.path.join(socks_dir, "vpngate_openvpn.go")
@@ -3642,7 +3653,6 @@ func queryTCP53OnStack(ctx context.Context, s *stack.Stack, dnsIP [4]byte, query
 	return parseDNSResponseIPv4(resp, txID)
 }
 
-// 持久复用 TLS 长连接的外层 DoT 查询（锁内检查取消状态，避免做无用功）
 func queryPersistentOuterDoT(ctx context.Context, dialer internet.Dialer, sess *sstpSession, query []byte, txID uint16) ([]byte, uint32, error) {
 	if dialer == nil || sess == nil {
 		return nil, 0, fmt.Errorf("nil dialer or session")
@@ -3754,7 +3764,6 @@ func ovpnFastResolveIPv4(ctx context.Context, dialer internet.Dialer, sess *sstp
 			}(srv)
 		}
 
-		// 给隧道内网 UDP DNS 250ms 优先窗口，避免外层 WARP DoT 抢跑返回跨洋 CDN
 		go func() {
 			select {
 			case <-time.After(250 * time.Millisecond):
@@ -3961,11 +3970,11 @@ func (t *tcpPacketIO) WriteRawStream(raw []byte) error {
 	return err
 }
 
-func (t *tcpPacketIO) Close() error                       { return t.raw.Close() }
-func (t *tcpPacketIO) LocalAddr() net.Addr                { return t.raw.LocalAddr() }
-func (t *tcpPacketIO) RemoteAddr() net.Addr               { return t.raw.RemoteAddr() }
-func (t *tcpPacketIO) SetDeadline(tm time.Time) error     { return t.raw.SetDeadline(tm) }
-func (t *tcpPacketIO) SetReadDeadline(tm time.Time) error { return t.raw.SetReadDeadline(tm) }
+func (t *tcpPacketIO) Close() error                        { return t.raw.Close() }
+func (t *tcpPacketIO) LocalAddr() net.Addr                 { return t.raw.LocalAddr() }
+func (t *tcpPacketIO) RemoteAddr() net.Addr                { return t.raw.RemoteAddr() }
+func (t *tcpPacketIO) SetDeadline(tm time.Time) error      { return t.raw.SetDeadline(tm) }
+func (t *tcpPacketIO) SetReadDeadline(tm time.Time) error  { return t.raw.SetReadDeadline(tm) }
 func (t *tcpPacketIO) SetWriteDeadline(tm time.Time) error { return t.raw.SetWriteDeadline(tm) }
 
 type udpPacketIO struct {
@@ -3995,12 +4004,12 @@ func (u *udpPacketIO) WritePacket(pkt []byte) error {
 	return err
 }
 
-func (u *udpPacketIO) WriteRawStream(raw []byte) error    { return u.WritePacket(raw) }
-func (u *udpPacketIO) Close() error                       { return u.raw.Close() }
-func (u *udpPacketIO) LocalAddr() net.Addr                { return u.raw.LocalAddr() }
-func (u *udpPacketIO) RemoteAddr() net.Addr               { return u.raw.RemoteAddr() }
-func (u *udpPacketIO) SetDeadline(tm time.Time) error     { return u.raw.SetDeadline(tm) }
-func (u *udpPacketIO) SetReadDeadline(tm time.Time) error { return u.raw.SetReadDeadline(tm) }
+func (u *udpPacketIO) WriteRawStream(raw []byte) error     { return u.WritePacket(raw) }
+func (u *udpPacketIO) Close() error                        { return u.raw.Close() }
+func (u *udpPacketIO) LocalAddr() net.Addr                 { return u.raw.LocalAddr() }
+func (u *udpPacketIO) RemoteAddr() net.Addr                { return u.raw.RemoteAddr() }
+func (u *udpPacketIO) SetDeadline(tm time.Time) error      { return u.raw.SetDeadline(tm) }
+func (u *udpPacketIO) SetReadDeadline(tm time.Time) error  { return u.raw.SetReadDeadline(tm) }
 func (u *udpPacketIO) SetWriteDeadline(tm time.Time) error { return u.raw.SetWriteDeadline(tm) }
 
 type unackedCtrlPkt struct {
@@ -4107,7 +4116,6 @@ func (c *ovpnControlConn) readerLoop() {
 	}
 }
 
-// 极速 250ms UDP 握手 ARQ 重传
 func (c *ovpnControlConn) arqRetransmitLoop() {
 	ticker := time.NewTicker(250 * time.Millisecond)
 	defer ticker.Stop()
@@ -4308,11 +4316,11 @@ func (c *ovpnControlConn) Close() error {
 	c.fail(io.ErrClosedPipe)
 	return c.pktIO.Close()
 }
-func (c *ovpnControlConn) LocalAddr() net.Addr                { return c.pktIO.LocalAddr() }
-func (c *ovpnControlConn) RemoteAddr() net.Addr               { return c.pktIO.RemoteAddr() }
-func (c *ovpnControlConn) SetDeadline(t time.Time) error      { return c.pktIO.SetDeadline(t) }
-func (c *ovpnControlConn) SetReadDeadline(t time.Time) error  { return c.pktIO.SetReadDeadline(t) }
-func (c *ovpnControlConn) SetWriteDeadline(t time.Time) error { return c.pktIO.SetWriteDeadline(t) }
+func (c *ovpnControlConn) LocalAddr() net.Addr                 { return c.pktIO.LocalAddr() }
+func (c *ovpnControlConn) RemoteAddr() net.Addr                { return c.pktIO.RemoteAddr() }
+func (c *ovpnControlConn) SetDeadline(t time.Time) error       { return c.pktIO.SetDeadline(t) }
+func (c *ovpnControlConn) SetReadDeadline(t time.Time) error   { return c.pktIO.SetReadDeadline(t) }
+func (c *ovpnControlConn) SetWriteDeadline(t time.Time) error  { return c.pktIO.SetWriteDeadline(t) }
 
 func openvpnPRF(secret, label, seed []byte, outLen int) []byte {
 	fullSeed := append(append([]byte{}, label...), seed...)
@@ -5158,7 +5166,7 @@ func dialOpenVPNSessionCore(serverDest net.Destination, dialer internet.Dialer, 
     with open(ovpn_file, "w", encoding="utf-8") as f:
         f.write(ovpn_src)
 
-    print("  ✔ [VPNGate OpenVPN 极速引擎] 成功注入 (250ms UDP ARQ + 隧道优先 DNS + 动态 MTU/MSS)")
+    print("  ✔ [VPNGate OpenVPN 严格协议引擎] 成功注入 (250ms UDP ARQ + 隧道优先 DNS + 动态 MTU/MSS)")
 
     if os.system("go mod tidy") != 0:
         raise RuntimeError("❌ go mod tidy 执行失败！")
@@ -5180,7 +5188,7 @@ def patch_warp_suite(
     import subprocess
     import urllib.request
 
-   # 8.1 gVisor TCP 内核调优 (InitialCwnd=64 + Cubic beta=0.82)
+    # 8.1 gVisor TCP 内核调优 (InitialCwnd=64 + Cubic beta=0.82)
     if enable_gvisor:
         r_gv = subprocess.run(
             ["go", "list", "-m", "-f", "{{.Dir}}", "gvisor.dev/gvisor"],
@@ -5217,6 +5225,7 @@ def patch_warp_suite(
             print(f"  ✔ [WARP/gVisor] InitialCwnd=64 ({patched_cwnd} 处)，Cubic beta=0.82 ({patched_cc} 处)")
         else:
             print("  ⚠ [WARP/gVisor] 未找到 gVisor 源码目录，跳过 TCP 调优")
+
     # 8.2 合入上游 PR #7372 (Fix noise after udphop，幂等保护)
     if enable_pr7372 and os.path.exists("transport/internet/finalmask/udphop"):
         pr_url = "https://github.com/XTLS/Xray-core/pull/7372.patch"
