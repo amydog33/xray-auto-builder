@@ -1743,7 +1743,7 @@ func dialMSSSTPSessionWithHint(serverDest net.Destination, dialer internet.Diale
 					sendCallConnected()
 					addr := tcpip.AddrFromSlice(pppData[6:10])
 					once.Do(func() {
-						errors.LogInfo(bgCtx, fmt.Sprintf("[VPNGate] 隧道就绪 (%s) | 协议: MS-SSTP | 端口: %d | IP: %s", slotKey, activePort, addr.String()))
+						errors.LogWarning(bgCtx, fmt.Sprintf("[VPNGate] 隧道就绪 (%s) | 协议: MS-SSTP | 端口: %d | IP: %s", slotKey, activePort, addr.String()))
 						ipReady <- addr
 					})
 				}
@@ -3158,7 +3158,7 @@ func dialSoftEtherNativeSessionWithHub(serverDest net.Destination, dialer intern
 								if udpAccel != nil {
 									modeTag = fmt.Sprintf("SoftEther-SSL+UDP加速V%d (UDP:%d)", udpAccel.version, udpAccel.getServerPort())
 								}
-								errors.LogInfo(bgCtx, fmt.Sprintf("[VPNGate] 隧道就绪 (%s) | 协议: %s | 端口: %d | IP: %s/%d", slotKey, modeTag, activePort, addr.String(), prefixLen))
+								errors.LogWarning(bgCtx, fmt.Sprintf("[VPNGate] 隧道就绪 (%s) | 协议: %s | 端口: %d | IP: %s/%d", slotKey, modeTag, activePort, addr.String(), prefixLen))
 								ipReady <- dhcpLease{ip: addr, prefixLen: prefixLen}
 							})
 						}
@@ -5383,7 +5383,7 @@ func dialOpenVPNSessionCore(serverDest net.Destination, dialer internet.Dialer, 
 	if usePDataV2 {
 		vLabel = "P_DATA_V2"
 	}
-	errors.LogInfo(bgCtx, fmt.Sprintf("[VPNGate] 隧道就绪 (%s) | 协议: %s (%s/%s) | 端口: %d | IP: %s", slotKey, protoLabel, cipherName, vLabel, targetDest.Port, localIP.String()))
+	errors.LogWarning(bgCtx, fmt.Sprintf("[VPNGate] 隧道就绪 (%s) | 协议: %s (%s/%s) | 端口: %d | IP: %s", slotKey, protoLabel, cipherName, vLabel, targetDest.Port, localIP.String()))
 
 	slotBackoff.Delete(slotKey)
 	bindSlotSession(baseKey, slotKey, sess)
