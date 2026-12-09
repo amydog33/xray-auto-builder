@@ -5534,7 +5534,7 @@ def patch_warp_suite(
         if not patched_ka:
             print("  ⚠ [WARP/KeepAlive] 未匹配到 KeepAlive 拼接逻辑，请检查 proxy/wireguard 源码")
 
-    # 8.4 握手超时自动热切本地 UDP 端口并重发 noise-pro ([WG-REBIND])
+    # 8.4 握手超时与 8s 静默断流自动热切本地 UDP 端口 ([WG-REBIND])
     if enable_rebind:
         bind_path = os.path.join(wg_dir, "bind.go")
         if os.path.exists(bind_path):
@@ -5543,7 +5543,7 @@ def patch_warp_suite(
             if "[WG-REBIND]" in bind_code:
                 print(f"  ✔ [WARP/Rebind] {bind_path} 已包含补丁 (幂等跳过)")
             else:
-                 bind_replacements = [
+                bind_replacements = [
                     (
                         '\t"sync"\n\t"syscall"',
                         '\t"sync"\n\t"syscall"\n\t"time"',
@@ -5699,7 +5699,7 @@ def patch_warp_suite(
                 if ok:
                     with open(bind_path, "w", encoding="utf-8", newline="\n") as f:
                         f.write(bind_code)
-                    print(f"  ✔ [WARP/Rebind] 已在 {bind_path} 注入握手超时自动换端口补丁")
+                    print(f"  ✔ [WARP/Rebind] 已在 {bind_path} 注入握手超时与 8s 断流自动换端口补丁")
 
     # 8.5 握手前随机垃圾包混淆 ([WG-JUNK]，适配 WARP / AmneziaWG 思路)
     if enable_junk:
@@ -5757,6 +5757,33 @@ func sendWGJunkPackets(c net.PacketConn, ep conn.Endpoint) {
                 with open(bind_path, "w", encoding="utf-8", newline="\n") as f:
                     f.write(bind_code)
                 print(f"  ✔ [WARP/Junk] 已在 {bind_path} 注入握手前垃圾包混淆补丁")
+
+    # 8.6 WireGuard 本地 UDP 缓冲区扩容至 4MB ([WG-UDPBUF])
+    bind_path = os.path.join(wg_dir, "bind.go")
+    if os.path.exists(bind_path):
+        with open(bind_path, "r", encoding="utf-8") as f:
+            bind_code = f.read()
+        if "tuneWGUDPBuf" in bind_code:
+            print(f"  ✔ [WARP/UDPBuf] {bind_path} 已包含补丁 (幂等跳过)")
+        else:
+            bind_code = bind_code.replace("\tb.PacketConn = c\n", "\ttuneWGUDPBuf(c)\n\tb.PacketConn = c\n", 1)
+            bind_code = bind_code.replace("\t\t\tb.PacketConn = newConn\n", "\t\t\ttuneWGUDPBuf(newConn)\n\t\t\tb.PacketConn = newConn\n", 1)
+            bind_code += '''
+
+func tuneWGUDPBuf(c net.PacketConn) {
+\ttype bufSetter interface {
+\t\tSetReadBuffer(int) error
+\t\tSetWriteBuffer(int) error
+\t}
+\tif s, ok := c.(bufSetter); ok {
+\t\t_ = s.SetReadBuffer(4 * 1024 * 1024)
+\t\t_ = s.SetWriteBuffer(4 * 1024 * 1024)
+\t}
+}
+'''
+            with open(bind_path, "w", encoding="utf-8", newline="\n") as f:
+                f.write(bind_code)
+            print(f"  ✔ [WARP/UDPBuf] 已在 {bind_path} 注入 4MB UDP 缓冲区扩容补丁")
 
 patch_warp_suite(
     enable_gvisor=True,
