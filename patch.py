@@ -5645,11 +5645,13 @@ def patch_warp_suite(
 \t\t\t\tneedRebind = true
 \t\t\t\tb.hsStreak = 1
 \t\t\t}
-\t\t} else if b.staleSince.IsZero() {
-\t\t\tb.staleSince = time.Now()
-\t\t} else if time.Since(b.staleSince) >= 8*time.Second && time.Since(b.lastRebind) >= 10*time.Second {
-\t\t\tneedRebind = true
-\t\t\tb.staleSince = time.Time{}
+\t\t} else if len(bufs) > 0 && len(bufs[0]) > 32 {
+\t\t\tif b.staleSince.IsZero() {
+\t\t\t\tb.staleSince = time.Now()
+\t\t\t} else if time.Since(b.staleSince) >= 8*time.Second && time.Since(b.lastRebind) >= 10*time.Second {
+\t\t\t\tneedRebind = true
+\t\t\t\tb.staleSince = time.Time{}
+\t\t\t}
 \t\t}
 \t\tif needRebind {
 \t\t\tb.rebinding = true
