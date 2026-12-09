@@ -5408,6 +5408,7 @@ def patch_warp_suite(
     enable_gvisor=True,
     enable_pr7372=True,
     enable_keepalive=True,
+	enable_junk=True,
     enable_rebind=True,
 ):
     import os
@@ -5682,16 +5683,74 @@ def patch_warp_suite(
                     else:
                         ok = False
                         print(f"  ⚠ [WARP/Rebind] 第 {idx} 处锚点未匹配，请检查 {bind_path}")
-                if ok:
+				if ok:
                     with open(bind_path, "w", encoding="utf-8", newline="\n") as f:
                         f.write(bind_code)
                     print(f"  ✔ [WARP/Rebind] 已在 {bind_path} 注入握手超时自动换端口补丁")
+
+    # 8.5 握手前随机垃圾包混淆 ([WG-JUNK]，适配 WARP / AmneziaWG 思路)
+    if enable_junk:
+        bind_path = os.path.join(wg_dir, "bind.go")
+        if os.path.exists(bind_path):
+            with open(bind_path, "r", encoding="utf-8") as f:
+                bind_code = f.read()
+            if "[WG-JUNK]" in bind_code:
+                print(f"  ✔ [WARP/Junk] {bind_path} 已包含补丁 (幂等跳过)")
+            else:
+                for imp in ['\tcrand "crypto/rand"', '\tmrand "math/rand/v2"', '\t"time"']:
+                    pkg = imp.split('"')[1]
+                    if f'"{pkg}"' not in bind_code:
+                        bind_code = bind_code.replace("import (\n", "import (\n" + imp + "\n", 1)
+
+                anchor = "\tif c == nil {"
+                junk_hook = (
+                    "\tif c != nil && len(bufs) > 0 && len(bufs[0]) == 148 && bufs[0][0] == 1 {\n"
+                    "\t\tsendWGJunkPackets(c, ep)\n"
+                    "\t}\n\n"
+                    + anchor
+                )
+                if anchor not in bind_code:
+                    raise RuntimeError(f"❌ [WARP/Junk] 未在 {bind_path} 找到锚点: {anchor}")
+
+                bind_code = bind_code.replace(anchor, junk_hook, 1)
+                bind_code += '''
+
+func sendWGJunkPackets(c net.PacketConn, ep conn.Endpoint) {
+\tif ep == nil {
+\t\treturn
+\t}
+\taddr, err := net.ResolveUDPAddr("udp", ep.DstToString())
+\tif err != nil {
+\t\treturn
+\t}
+\tconst (
+\t\tjc   = 4
+\t\tjmin = 40
+\t\tjmax = 120
+\t)
+\tfor range jc {
+\t\tsize := jmin + mrand.IntN(jmax-jmin+1)
+\t\tjunk := make([]byte, size)
+\t\t_, _ = crand.Read(junk)
+\t\tif junk[0] >= 1 && junk[0] <= 4 {
+\t\t\tjunk[0] += 10
+\t\t}
+\t\t_, _ = c.WriteTo(junk, addr)
+\t\ttime.Sleep(time.Duration(5+mrand.IntN(15)) * time.Millisecond)
+\t}
+\terrors.LogDebug(context.Background(), "[WG-JUNK] sent ", jc, " junk packets before handshake")
+}
+'''
+                with open(bind_path, "w", encoding="utf-8", newline="\n") as f:
+                    f.write(bind_code)
+                print(f"  ✔ [WARP/Junk] 已在 {bind_path} 注入握手前垃圾包混淆补丁")
 
 patch_warp_suite(
     enable_gvisor=True,
     enable_pr7372=True,
     enable_keepalive=True,
     enable_rebind=True,
+    enable_junk=True,
 )
 
 print("🎉 Xray 核心所有定制补丁注入完成！请执行编译即可。")
