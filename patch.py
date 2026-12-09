@@ -5512,7 +5512,7 @@ def patch_warp_suite(
             r'\1if \2.KeepAlive != "" && \2.KeepAlive != "0" {\n'
             r'\3\4.WriteString("persistent_keepalive_interval=" + \2.KeepAlive + "\\n")\n'
             r'\1} else {\n'
-            r'\3\4.WriteString("persistent_keepalive_interval=25\\n") // [WG-KEEPALIVE]\n'
+            r'\3\4.WriteString("persistent_keepalive_interval=15\\n") // [WG-KEEPALIVE]\n'
             r'\1}'
         )
         for fname in os.listdir(wg_dir):
@@ -5543,14 +5543,14 @@ def patch_warp_suite(
             if "[WG-REBIND]" in bind_code:
                 print(f"  ✔ [WARP/Rebind] {bind_path} 已包含补丁 (幂等跳过)")
             else:
-                bind_replacements = [
+                 bind_replacements = [
                     (
                         '\t"sync"\n\t"syscall"',
                         '\t"sync"\n\t"syscall"\n\t"time"',
                     ),
                     (
                         '\tnet.PacketConn\n\tcloseCh chan struct{}\n\tmu      sync.Mutex\n}',
-                        '\tnet.PacketConn\n\tcloseCh    chan struct{}\n\tmu         sync.Mutex\n\thsStreak   int\n\trebinding  bool\n\tlastRebind time.Time\n}',
+                        '\tnet.PacketConn\n\tcloseCh    chan struct{}\n\tmu         sync.Mutex\n\thsStreak   int\n\trebinding  bool\n\tlastRebind time.Time\n\tlastRx     time.Time\n}',
                     ),
                     (
                         '''\tb.PacketConn = c
@@ -5585,6 +5585,7 @@ def patch_warp_suite(
 \tb.hsStreak = 0
 \tb.rebinding = false
 \tb.lastRebind = time.Time{}
+\tb.lastRx = time.Time{}
 
 \treturn []conn.ReceiveFunc{
 \t\tfunc(bufs [][]byte, sizes []int, eps []conn.Endpoint) (n int, err error) {
@@ -5621,6 +5622,7 @@ def patch_warp_suite(
 \t\t\t\t}
 \t\t\t\tb.mu.Lock()
 \t\t\t\tb.hsStreak = 0
+\t\t\t\tb.lastRx = time.Now()
 \t\t\t\tb.mu.Unlock()
 \t\t\t\tif n > 3 {''',
                     ),
@@ -5635,13 +5637,21 @@ def patch_warp_suite(
 \tb.mu.Lock()
 \tc := b.PacketConn
 \tneedRebind := false
-\tif c != nil && len(bufs) > 0 && len(bufs[0]) == 148 && bufs[0][0] == 1 {
-\t\tb.hsStreak++
-\t\tif b.hsStreak >= 2 && !b.rebinding && time.Since(b.lastRebind) >= 10*time.Second {
+\tisHandshake := len(bufs) > 0 && len(bufs[0]) == 148 && bufs[0][0] == 1
+\tif c != nil && !b.rebinding && time.Since(b.lastRebind) >= 10*time.Second {
+\t\tif isHandshake {
+\t\t\tb.hsStreak++
+\t\t\tif b.hsStreak >= 2 {
+\t\t\t\tneedRebind = true
+\t\t\t\tb.hsStreak = 1
+\t\t\t}
+\t\t} else if !b.lastRx.IsZero() && time.Since(b.lastRx) >= 8*time.Second {
 \t\t\tneedRebind = true
+\t\t\tb.lastRx = time.Time{}
+\t\t}
+\t\tif needRebind {
 \t\t\tb.rebinding = true
 \t\t\tb.lastRebind = time.Now()
-\t\t\tb.hsStreak = 1
 \t\t}
 \t}
 \tctx := b.ctx
@@ -5661,7 +5671,10 @@ def patch_warp_suite(
 \t\t\tc = newConn
 \t\t\tb.mu.Unlock()
 \t\t\t_ = oldConn.Close()
-\t\t\terrors.LogWarning(context.Background(), "[WG-REBIND] handshake timeout, switched to new local UDP port")
+\t\t\terrors.LogWarning(context.Background(), "[WG-REBIND] silent drop or timeout, switched to new local UDP port")
+\t\t\tif !isHandshake {
+\t\t\t\tsendWGJunkPackets(c, ep)
+\t\t\t}
 \t\t} else {
 \t\t\tb.mu.Unlock()
 \t\t\tif newConn != nil {
