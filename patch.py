@@ -5534,7 +5534,7 @@ def patch_warp_suite(
         if not patched_ka:
             print("  ⚠ [WARP/KeepAlive] 未匹配到 KeepAlive 拼接逻辑，请检查 proxy/wireguard 源码")
 
-   # 8.4 握手超时与 8s 真实断流自动热切本地 UDP 端口 ([WG-REBIND])
+   # 8.4 握手重试与断流恢复握手时自动热切本地 UDP 端口 ([WG-REBIND])
     if enable_rebind:
         bind_path = os.path.join(wg_dir, "bind.go")
         if os.path.exists(bind_path):
@@ -5550,7 +5550,7 @@ def patch_warp_suite(
                     ),
                     (
                         '\tnet.PacketConn\n\tcloseCh chan struct{}\n\tmu      sync.Mutex\n}',
-                        '\tnet.PacketConn\n\tcloseCh    chan struct{}\n\tmu         sync.Mutex\n\thsStreak   int\n\trebinding  bool\n\tlastRebind time.Time\n\tstaleSince time.Time\n\tlastTx     time.Time\n\ttxUnacked  int\n}',
+                        '\tnet.PacketConn\n\tcloseCh    chan struct{}\n\tmu         sync.Mutex\n\thsStreak   int\n\trebinding  bool\n\tlastRebind time.Time\n\tlastRx     time.Time\n}',
                     ),
                     (
                         '''\tb.PacketConn = c
@@ -5585,9 +5585,7 @@ def patch_warp_suite(
 \tb.hsStreak = 0
 \tb.rebinding = false
 \tb.lastRebind = time.Time{}
-\tb.staleSince = time.Time{}
-\tb.lastTx = time.Time{}
-\tb.txUnacked = 0
+\tb.lastRx = time.Time{}
 
 \treturn []conn.ReceiveFunc{
 \t\tfunc(bufs [][]byte, sizes []int, eps []conn.Endpoint) (n int, err error) {
@@ -5624,8 +5622,7 @@ def patch_warp_suite(
 \t\t\t\t}
 \t\t\t\tb.mu.Lock()
 \t\t\t\tb.hsStreak = 0
-\t\t\t\tb.staleSince = time.Time{}
-\t\t\t\tb.txUnacked = 0
+\t\t\t\tb.lastRx = time.Now()
 \t\t\t\tb.mu.Unlock()
 \t\t\t\tif n > 3 {''',
                     ),
@@ -5641,29 +5638,12 @@ def patch_warp_suite(
 \tc := b.PacketConn
 \tneedRebind := false
 \tisHandshake := len(bufs) > 0 && len(bufs[0]) == 148 && bufs[0][0] == 1
-\tif c != nil && !b.rebinding {
+\tif c != nil && isHandshake && !b.rebinding {
 \t\tnow := time.Now()
-\t\tif isHandshake {
-\t\t\tb.hsStreak++
-\t\t\tif b.hsStreak >= 2 && now.Sub(b.lastRebind) >= 10*time.Second {
-\t\t\t\tneedRebind = true
-\t\t\t\tb.hsStreak = 1
-\t\t\t}
-\t\t} else if len(bufs) > 0 && len(bufs[0]) > 32 {
-\t\t\tif b.staleSince.IsZero() || now.Sub(b.lastTx) > 6*time.Second {
-\t\t\t\tb.staleSince = now
-\t\t\t\tb.txUnacked = 1
-\t\t\t} else {
-\t\t\t\tb.txUnacked++
-\t\t\t\tif b.txUnacked >= 4 && now.Sub(b.staleSince) >= 8*time.Second && now.Sub(b.lastRebind) >= 10*time.Second {
-\t\t\t\t\tneedRebind = true
-\t\t\t\t\tb.staleSince = time.Time{}
-\t\t\t\t\tb.txUnacked = 0
-\t\t\t\t}
-\t\t\t}
-\t\t\tb.lastTx = now
-\t\t}
-\t\tif needRebind {
+\t\tb.hsStreak++
+\t\tif (b.hsStreak >= 2 || (!b.lastRx.IsZero() && now.Sub(b.lastRx) >= 12*time.Second)) && now.Sub(b.lastRebind) >= 10*time.Second {
+\t\t\tneedRebind = true
+\t\t\tb.hsStreak = 1
 \t\t\tb.rebinding = true
 \t\t\tb.lastRebind = now
 \t\t}
@@ -5685,10 +5665,7 @@ def patch_warp_suite(
 \t\t\tc = newConn
 \t\t\tb.mu.Unlock()
 \t\t\t_ = oldConn.Close()
-\t\t\terrors.LogWarning(context.Background(), "[WG-REBIND] silent drop or timeout, switched to new local UDP port")
-\t\t\tif !isHandshake {
-\t\t\t\tsendWGJunkPackets(c, ep)
-\t\t\t}
+\t\t\terrors.LogWarning(context.Background(), "[WG-REBIND] handshake recovery, switched to new local UDP port")
 \t\t} else {
 \t\t\tb.mu.Unlock()
 \t\t\tif newConn != nil {
@@ -5713,8 +5690,7 @@ def patch_warp_suite(
                 if ok:
                     with open(bind_path, "w", encoding="utf-8", newline="\n") as f:
                         f.write(bind_code)
-                    print(f"  ✔ [WARP/Rebind] 已在 {bind_path} 注入握手超时与 8s 真实断流自动换端口补丁")
-
+                    print(f"  ✔ [WARP/Rebind] 已在 {bind_path} 注入握手安全换端口补丁")
     # 8.5 握手前随机垃圾包混淆 ([WG-JUNK]，适配 WARP / AmneziaWG 思路)
     if enable_junk:
         bind_path = os.path.join(wg_dir, "bind.go")
