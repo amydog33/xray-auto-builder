@@ -5683,7 +5683,7 @@ def patch_warp_suite(
                     else:
                         ok = False
                         print(f"  ⚠ [WARP/Rebind] 第 {idx} 处锚点未匹配，请检查 {bind_path}")
-				if ok:
+                if ok:
                     with open(bind_path, "w", encoding="utf-8", newline="\n") as f:
                         f.write(bind_code)
                     print(f"  ✔ [WARP/Rebind] 已在 {bind_path} 注入握手超时自动换端口补丁")
