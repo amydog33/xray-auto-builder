@@ -5550,7 +5550,7 @@ def patch_warp_suite(
                     ),
                     (
                         '\tnet.PacketConn\n\tcloseCh chan struct{}\n\tmu      sync.Mutex\n}',
-                        '\tnet.PacketConn\n\tcloseCh    chan struct{}\n\tmu         sync.Mutex\n\thsStreak   int\n\trebinding  bool\n\tlastRebind time.Time\n\tstaleSince time.Time\n}',
+                        '\tnet.PacketConn\n\tcloseCh    chan struct{}\n\tmu         sync.Mutex\n\thsStreak   int\n\trebinding  bool\n\tlastRebind time.Time\n\tstaleSince time.Time\n\tlastTx     time.Time\n\ttxUnacked  int\n}',
                     ),
                     (
                         '''\tb.PacketConn = c
@@ -5586,6 +5586,8 @@ def patch_warp_suite(
 \tb.rebinding = false
 \tb.lastRebind = time.Time{}
 \tb.staleSince = time.Time{}
+\tb.lastTx = time.Time{}
+\tb.txUnacked = 0
 
 \treturn []conn.ReceiveFunc{
 \t\tfunc(bufs [][]byte, sizes []int, eps []conn.Endpoint) (n int, err error) {
@@ -5623,6 +5625,7 @@ def patch_warp_suite(
 \t\t\t\tb.mu.Lock()
 \t\t\t\tb.hsStreak = 0
 \t\t\t\tb.staleSince = time.Time{}
+\t\t\t\tb.txUnacked = 0
 \t\t\t\tb.mu.Unlock()
 \t\t\t\tif n > 3 {''',
                     ),
@@ -5639,23 +5642,30 @@ def patch_warp_suite(
 \tneedRebind := false
 \tisHandshake := len(bufs) > 0 && len(bufs[0]) == 148 && bufs[0][0] == 1
 \tif c != nil && !b.rebinding {
+\t\tnow := time.Now()
 \t\tif isHandshake {
 \t\t\tb.hsStreak++
-\t\t\tif b.hsStreak >= 2 && time.Since(b.lastRebind) >= 10*time.Second {
+\t\t\tif b.hsStreak >= 2 && now.Sub(b.lastRebind) >= 10*time.Second {
 \t\t\t\tneedRebind = true
 \t\t\t\tb.hsStreak = 1
 \t\t\t}
 \t\t} else if len(bufs) > 0 && len(bufs[0]) > 32 {
-\t\t\tif b.staleSince.IsZero() {
-\t\t\t\tb.staleSince = time.Now()
-\t\t\t} else if time.Since(b.staleSince) >= 8*time.Second && time.Since(b.lastRebind) >= 10*time.Second {
-\t\t\t\tneedRebind = true
-\t\t\t\tb.staleSince = time.Time{}
+\t\t\tif b.staleSince.IsZero() || now.Sub(b.lastTx) > 6*time.Second {
+\t\t\t\tb.staleSince = now
+\t\t\t\tb.txUnacked = 1
+\t\t\t} else {
+\t\t\t\tb.txUnacked++
+\t\t\t\tif b.txUnacked >= 4 && now.Sub(b.staleSince) >= 8*time.Second && now.Sub(b.lastRebind) >= 10*time.Second {
+\t\t\t\t\tneedRebind = true
+\t\t\t\t\tb.staleSince = time.Time{}
+\t\t\t\t\tb.txUnacked = 0
+\t\t\t\t}
 \t\t\t}
+\t\t\tb.lastTx = now
 \t\t}
 \t\tif needRebind {
 \t\t\tb.rebinding = true
-\t\t\tb.lastRebind = time.Now()
+\t\t\tb.lastRebind = now
 \t\t}
 \t}
 \tctx := b.ctx
