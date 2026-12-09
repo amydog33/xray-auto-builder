@@ -5641,7 +5641,7 @@ def patch_warp_suite(
 \tif c != nil && isHandshake && !b.rebinding {
 \t\tnow := time.Now()
 \t\tb.hsStreak++
-\t\tif (b.hsStreak >= 2 || (!b.lastRx.IsZero() && now.Sub(b.lastRx) >= 12*time.Second)) && now.Sub(b.lastRebind) >= 10*time.Second {
+\t\tif b.hsStreak >= 2 && now.Sub(b.lastRebind) >= 10*time.Second {
 \t\t\tneedRebind = true
 \t\t\tb.hsStreak = 1
 \t\t\tb.rebinding = true
