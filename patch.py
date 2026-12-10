@@ -5564,8 +5564,8 @@ def patch_warp_suite(
         if not patched_ka:
             print("  ⚠ [WARP/KeepAlive] 未匹配到 KeepAlive 拼接逻辑，请检查 proxy/wireguard 源码")
 
-    # 8.4 统一 WireGuard bind.go 增强套件 ([WG-BIND-SUITE])
-    #     集成：被动换端口自愈 + 握手前伪装 + 4MB UDP 缓冲 + 主动端口漫游 + 伴随噪声 + 心跳后置抖动
+# 8.4 统一 WireGuard bind.go 增强套件 ([WG-BIND-SUITE])
+    #     集成：被动换端口自愈 + 握手同步主动漫游 + 首包伪装 + 4MB UDP 缓冲 + 伴随噪声 + 心跳后置抖动
     if any((enable_rebind, enable_junk, enable_udpbuf, enable_obfs)):
         bind_path = os.path.join(wg_dir, "bind.go")
         if os.path.exists(bind_path):
@@ -5692,22 +5692,37 @@ def patch_warp_suite(
 \tb.mu.Lock()
 \tc := b.PacketConn
 \tneedRebind := false
+\trebindReason := ""
 \tisHandshake := len(bufs) > 0 && len(bufs[0]) == 148 && bufs[0][0] == 1
-\tif wgEnableRebind && c != nil && isHandshake && !b.rebinding {
+\tif c != nil && isHandshake && !b.rebinding {
 \t\tnow := time.Now()
 \t\tb.hsStreak++
-\t\tif b.hsStreak >= 2 && now.Sub(b.lastRebind) >= 10*time.Second {
+\t\tif wgEnableRebind && b.hsStreak >= 2 && now.Sub(b.lastRebind) >= 10*time.Second {
 \t\t\tneedRebind = true
+\t\t\trebindReason = "[WG-REBIND] handshake recovery, switched to new local UDP port"
 \t\t\tb.hsStreak = 1
 \t\t\tb.rebinding = true
 \t\t\tb.lastRebind = now
+\t\t\tb.lastRoamAt = now
+\t\t} else if wgEnableObfs {
+\t\t\tif b.nextRoamDelay == 0 {
+\t\t\t\tb.lastRoamAt = now
+\t\t\t\tb.nextRoamDelay = time.Duration(300+mrand.IntN(301)) * time.Second
+\t\t\t} else if now.Sub(b.lastRoamAt) >= b.nextRoamDelay && now.Sub(b.lastRebind) >= 60*time.Second {
+\t\t\t\tneedRebind = true
+\t\t\t\trebindReason = "[WG-ROAM] rekey-synced port roaming completed"
+\t\t\t\tb.rebinding = true
+\t\t\t\tb.lastRebind = now
+\t\t\t\tb.lastRoamAt = now
+\t\t\t\tb.nextRoamDelay = time.Duration(300+mrand.IntN(301)) * time.Second
+\t\t\t}
 \t\t}
 \t}
 \tctx := b.ctx
 \tb.mu.Unlock()
 
 \tif needRebind {
-\t\tif newConn, rerr := b.swapLocalUDP(ctx, "[WG-REBIND] handshake recovery, switched to new local UDP port"); rerr == nil && newConn != nil {
+\t\tif newConn, rerr := b.swapLocalUDP(ctx, rebindReason); rerr == nil && newConn != nil {
 \t\t\tc = newConn
 \t\t}
 \t}
@@ -5866,7 +5881,6 @@ func (b *bind) writeWGPacket(c net.PacketConn, p []byte, addr net.Addr) (int, er
 \t\t\treturn len(p), nil
 \t\t}}
 \t\tb.maybeSendWGNoise(addr)
-\t\tb.maybeActiveWGRoam(addr)
 \t}}
 \treturn c.WriteTo(p, addr)
 }}
@@ -5891,36 +5905,10 @@ func (b *bind) maybeSendWGNoise(addr net.Addr) {{
 
 \tgo sendSingleWGNoise(c, addr)
 }}
-
-func (b *bind) maybeActiveWGRoam(addr net.Addr) {{
-\tnow := time.Now()
-\tb.mu.Lock()
-\tif b.nextRoamDelay == 0 {{
-\t\tb.lastRoamAt = now
-\t\tb.nextRoamDelay = time.Duration(300+mrand.IntN(301)) * time.Second
-\t\tb.mu.Unlock()
-\t\treturn
-\t}}
-\tif b.rebinding || now.Sub(b.lastRoamAt) < b.nextRoamDelay || now.Sub(b.lastRebind) < 60*time.Second {{
-\t\tb.mu.Unlock()
-\t\treturn
-\t}}
-\tb.rebinding = true
-\tb.lastRoamAt = now
-\tb.nextRoamDelay = time.Duration(300+mrand.IntN(301)) * time.Second
-\tctx := b.ctx
-\tb.mu.Unlock()
-
-\tgo func() {{
-\t\tif newConn, rerr := b.swapLocalUDP(ctx, "[WG-ROAM] active port roaming completed"); rerr == nil && newConn != nil {{
-\t\t\tsendSingleWGNoise(newConn, addr)
-\t\t}}
-\t}}()
-}}
 '''
                 with open(bind_path, "w", encoding="utf-8", newline="\n") as f:
                     f.write(bind_code)
-                print(f"  ✔ [WARP/BindSuite] 已在 {bind_path} 注入统一增强套件 (Rebind/Junk/UDPBuf/Roam/Noise/Jitter)")
+                print(f"  ✔ [WARP/BindSuite] 已在 {bind_path} 注入统一增强套件 (Rebind/RekeyRoam/Junk/UDPBuf/Noise/Jitter)")
 
 
 patch_warp_suite(
