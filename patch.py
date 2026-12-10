@@ -5705,14 +5705,14 @@ def patch_warp_suite(
 \t\t} else if wgEnableObfs {
 \t\t\tif b.nextRoamDelay == 0 {
 \t\t\t\tb.lastRoamAt = now
-\t\t\t\tb.nextRoamDelay = time.Duration(900+mrand.IntN(901)) * time.Second
+\t\t\t\tb.nextRoamDelay = time.Duration(480+mrand.IntN(421)) * time.Second
 \t\t\t} else if now.Sub(b.lastRoamAt) >= b.nextRoamDelay && now.Sub(b.lastRebind) >= 60*time.Second {
 \t\t\t\tneedRebind = true
 \t\t\t\trebindReason = "[WG-ROAM] rekey-synced port roaming completed"
 \t\t\t\tb.rebinding = true
 \t\t\t\tb.lastRebind = now
 \t\t\t\tb.lastRoamAt = now
-\t\t\t\tb.nextRoamDelay = time.Duration(900+mrand.IntN(901)) * time.Second
+\t\t\t\tb.nextRoamDelay = time.Duration(480+mrand.IntN(421)) * time.Second
 \t\t\t}
 \t\t}
 \t}
