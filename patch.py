@@ -5457,50 +5457,75 @@ def patch_warp_suite(
         else:
             print("  ⚠ [WARP/gVisor] 未找到 gVisor 源码目录，跳过 TCP 调优")
 
-    # 8.2 合入上游 PR #7372 (Fix noise after udphop，幂等保护)
+   # 8.2 合入上游 PR #7372 (Fix noise after udphop，优先走 GitHub API + 自动重试)
     if enable_pr7372 and os.path.exists("transport/internet/finalmask/udphop"):
-        pr_url = "https://github.com/XTLS/Xray-core/pull/7372.patch"
-        pr_file = "_pr7372_noise_udphop.patch"
-        try:
-            req = urllib.request.Request(pr_url, headers={"User-Agent": "xray-patch/1.0"})
-            with urllib.request.urlopen(req, timeout=20) as resp:
-                with open(pr_file, "wb") as pf:
-                    pf.write(resp.read())
-        except Exception as e:
-            r_dl = subprocess.run(["curl", "-fsSL", pr_url, "-o", pr_file], capture_output=True, text=True)
-            if r_dl.returncode != 0 or not os.path.exists(pr_file):
-                raise RuntimeError(f"❌ 下载 PR #7372 补丁失败: {e} | {r_dl.stderr.strip()}")
+        import time
 
-        try:
-            rev = subprocess.run(
-                ["git", "apply", "--reverse", "--check", "--ignore-whitespace", pr_file],
-                capture_output=True,
-                text=True,
-            )
-            if rev.returncode == 0:
-                print("  ✔ [WARP/Finalmask] PR #7372 已合入 (幂等跳过)")
-            else:
-                chk = subprocess.run(
-                    ["git", "apply", "--check", "--ignore-whitespace", pr_file],
+        pr_file = "_pr7372_noise_udphop.patch"
+        gh_token = os.environ.get("GITHUB_TOKEN", "").strip()
+        sources = [
+            (
+                "https://api.github.com/repos/XTLS/Xray-core/pulls/7372",
+                {
+                    "User-Agent": "xray-patch/1.0",
+                    "Accept": "application/vnd.github.v3.patch",
+                    **({"Authorization": f"Bearer {gh_token}"} if gh_token else {}),
+                },
+            ),
+            (
+                "https://github.com/XTLS/Xray-core/pull/7372.patch",
+                {"User-Agent": "xray-patch/1.0"},
+            ),
+        ]
+
+        downloaded = False
+        last_err = ""
+        for attempt in range(1, 4):
+            for url, headers in sources:
+                try:
+                    req = urllib.request.Request(url, headers=headers)
+                    with urllib.request.urlopen(req, timeout=20) as resp:
+                        data = resp.read()
+                    if data and b"diff --git" in data:
+                        with open(pr_file, "wb") as pf:
+                            pf.write(data)
+                        downloaded = True
+                        break
+                except Exception as e:
+                    last_err = f"{url} -> {e}"
+            if downloaded:
+                break
+            time.sleep(attempt * 3)
+
+        if not downloaded:
+            print(f"  ⚠ [WARP/Finalmask] 下载 PR #7372 失败，跳过此项继续编译: {last_err}")
+        else:
+            try:
+                rev = subprocess.run(
+                    ["git", "apply", "--reverse", "--check", "--ignore-whitespace", pr_file],
                     capture_output=True,
                     text=True,
                 )
-                cmd = (
-                    ["git", "apply", "--ignore-whitespace", pr_file]
-                    if chk.returncode == 0
-                    else ["git", "apply", "--3way", "--ignore-whitespace", pr_file]
-                )
-                res = subprocess.run(cmd, capture_output=True, text=True)
-                if res.returncode != 0:
-                    raise RuntimeError(f"❌ 应用 PR #7372 补丁失败:\n{res.stderr.strip()}")
-                print("  ✔ [WARP/Finalmask] PR #7372 补丁合入成功")
-        finally:
-            if os.path.exists(pr_file):
-                os.remove(pr_file)
-
-    wg_dir = "proxy/wireguard"
-    if not os.path.exists(wg_dir):
-        return
+                if rev.returncode == 0:
+                    print("  ✔ [WARP/Finalmask] PR #7372 已合入 (幂等跳过)")
+                else:
+                    chk = subprocess.run(
+                        ["git", "apply", "--check", "--ignore-whitespace", pr_file],
+                        capture_output=True,
+                        text=True,
+                    )
+                    cmd = (
+                        ["git", "apply", "--ignore-whitespace", pr_file]
+                        if chk.returncode == 0
+                        else ["git", "apply", "--3way", "--ignore-whitespace", pr_file]
+                    )
+                    res = subprocess.run(cmd, capture_output=True, text=True)
+                    if res.returncode != 0:
+                        raise RuntimeError(f"❌ 应用 PR #7372 补丁失败:\n{res.stderr.strip()}")
+                    print("  ✔ [WARP/Finalmask] PR #7372 补丁合入成功")
+            finally:
+                if os.path.exists(pr_file):
+                    os.remove(pr_file)
 
     # 8.3 原生 WireGuard 节点默认注入 15s KeepAlive (防 v2rayN 闲置断连)
     if enable_keepalive:
