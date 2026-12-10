@@ -5528,7 +5528,7 @@ def patch_warp_suite(
                     os.remove(pr_file)
     wg_dir = "proxy/wireguard"
     if not os.path.exists(wg_dir):
-		return
+        return
 
     # 8.3 原生 WireGuard 节点默认注入 15s KeepAlive (防 v2rayN 闲置断连)
     if enable_keepalive:
