@@ -5820,7 +5820,12 @@ func (b *bind) swapLocalUDP(ctx context.Context, logMsg string) (net.PacketConn,
 \t\tb.PacketConn = newConn
 \t\tb.lastRebind = time.Now()
 \t\tb.mu.Unlock()
-\t\t_ = oldConn.Close()
+\t\t// 软切换：立即唤醒收包循环切到新端口，旧端口延迟 5 秒再关闭，避免在途尾包触发 ICMP 不可达
+\t\t_ = oldConn.SetReadDeadline(time.Now())
+\t\tgo func(oc net.PacketConn) {
+\t\t\ttime.Sleep(5 * time.Second)
+\t\t\t_ = oc.Close()
+\t\t}(oldConn)
 \t\terrors.LogWarning(context.Background(), logMsg)
 \t\treturn newConn, nil
 \t}
@@ -5836,21 +5841,26 @@ func (b *bind) swapLocalUDP(ctx context.Context, logMsg string) (net.PacketConn,
 
 func (b *bind) writeWGPacket(c net.PacketConn, p []byte, addr net.Addr) (int, error) {
 \tif wgEnableObfs && len(p) > 0 && p[0] == 4 {
-\t\t// 32 字节心跳包此时已由 Xray 写入 reserved，做 0-3s 微抖动
+\t\t// 32 字节心跳包做 0-3s 微抖动；但刚换完端口的 5 秒内 0 延迟直发，确保新会话秒确认
 \t\tif len(p) == 32 {
-\t\t\tpktCopy := make([]byte, len(p))
-\t\t\tcopy(pktCopy, p)
-\t\t\tjitter := time.Duration(mrand.IntN(3001)) * time.Millisecond
-\t\t\tgo func(data []byte, d time.Duration, dst net.Addr) {
-\t\t\t\ttime.Sleep(d)
-\t\t\t\tb.mu.Lock()
-\t\t\t\tcur := b.PacketConn
-\t\t\t\tb.mu.Unlock()
-\t\t\t\tif cur != nil {
-\t\t\t\t\t_, _ = cur.WriteTo(data, dst)
-\t\t\t\t}
-\t\t\t}(pktCopy, jitter, addr)
-\t\t\treturn len(p), nil
+\t\t\tb.mu.Lock()
+\t\t\trecentRebind := !b.lastRebind.IsZero() && time.Since(b.lastRebind) < 5*time.Second
+\t\t\tb.mu.Unlock()
+\t\t\tif !recentRebind {
+\t\t\t\tpktCopy := make([]byte, len(p))
+\t\t\t\tcopy(pktCopy, p)
+\t\t\t\tjitter := time.Duration(mrand.IntN(3001)) * time.Millisecond
+\t\t\t\tgo func(data []byte, d time.Duration, dst net.Addr) {
+\t\t\t\t\ttime.Sleep(d)
+\t\t\t\t\tb.mu.Lock()
+\t\t\t\t\tcur := b.PacketConn
+\t\t\t\t\tb.mu.Unlock()
+\t\t\t\t\tif cur != nil {
+\t\t\t\t\t\t_, _ = cur.WriteTo(data, dst)
+\t\t\t\t\t}
+\t\t\t\t}(pktCopy, jitter, addr)
+\t\t\t\treturn len(p), nil
+\t\t\t}
 \t\t}
 \t\t// 仅在活跃数据包传输时，按 60-120s 间隔附带 1 个 QUIC 短包
 \t\tb.maybeSendWGNoise(addr)
