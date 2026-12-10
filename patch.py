@@ -567,9 +567,9 @@ func (u *seUDPAccel) isReady() bool {
 	if u == nil || u.closed.Load() || !u.ready.Load() {
 		return false
 	}
-	limit := 15 * time.Second
+	limit := 25 * time.Second
 	if u.fastDetect {
-		limit = 10 * time.Second
+		limit = 15 * time.Second
 	}
 	return time.Now().UnixNano()-u.lastRxNano.Load() < int64(limit)
 }
@@ -2471,10 +2471,10 @@ func (sess *sstpSession) startSEUDPAccel(connCtx context.Context, serverDest net
 		}
 
 		kaInterval := 600 * time.Millisecond
-		kaTimeout := 15 * time.Second
+		kaTimeout := 25 * time.Second
 		if u.fastDetect {
 			kaInterval = 500 * time.Millisecond
-			kaTimeout = 10 * time.Second
+			kaTimeout = 15 * time.Second
 		}
 
 		ticker := time.NewTicker(kaInterval)
@@ -5906,7 +5906,54 @@ func (b *bind) maybeSendWGNoise(addr net.Addr) {
                     f"  ✔ [WARP/BindSuite] 已在 {bind_path} 注入统一增强套件 "
                     "(Rebind/15-30mRekeyRoam/2xQUICInit/60-120sQUICShort/0-3sJitter/4MBBuf)"
                 )
+    # 8.5 缩短 wireguard-go 断流探测超时 (15s -> 6s)，抢在 VPNGate 超时前完成同端口二次握手自愈
+    if enable_rebind or enable_obfs:
+        import shutil
+        import subprocess
 
+        wg_local_dir = "_wg_patched"
+        timers_path = os.path.join(wg_local_dir, "device", "timers.go")
+        if not os.path.exists(timers_path):
+            subprocess.run(["go", "mod", "download", "golang.zx2c4.com/wireguard"], check=True)
+            wg_mod_dir = subprocess.check_output(
+                ["go", "list", "-m", "-f", "{{.Dir}}", "golang.zx2c4.com/wireguard"],
+                text=True,
+            ).strip()
+            if os.path.exists(wg_local_dir):
+                shutil.rmtree(wg_local_dir)
+            shutil.copytree(wg_mod_dir, wg_local_dir)
+            for root, _, files in os.walk(wg_local_dir):
+                os.chmod(root, 0o755)
+                for fn in files:
+                    os.chmod(os.path.join(root, fn), 0o644)
+
+        with open(timers_path, "r", encoding="utf-8") as f:
+            timers_code = f.read()
+
+        if "[WG-FAST-HEAL]" in timers_code:
+            print(f"  ✔ [WARP/FastHeal] {timers_path} 已包含补丁 (幂等跳过)")
+        else:
+            nh_pattern = re.compile(
+                r'peer\.timers\.newHandshake\.Mod\(\s*KeepaliveTimeout\s*\+\s*RekeyTimeout'
+            )
+            new_timers, n_nh = nh_pattern.subn(
+                'peer.timers.newHandshake.Mod(6*time.Second /* [WG-FAST-HEAL] */',
+                timers_code,
+                count=1,
+            )
+            if n_nh == 0:
+                raise RuntimeError(f"❌ [WARP/FastHeal] 未在 {timers_path} 匹配到 newHandshake 定时器")
+            with open(timers_path, "w", encoding="utf-8", newline="\n") as f:
+                f.write(new_timers)
+            print(f"  ✔ [WARP/FastHeal] 已将 {timers_path} 断流重握超时从 15s 缩短至 6s")
+
+        with open("go.mod", "r", encoding="utf-8") as f:
+            gomod = f.read()
+        replace_line = "replace golang.zx2c4.com/wireguard => ./_wg_patched"
+        if replace_line not in gomod:
+            with open("go.mod", "a", encoding="utf-8", newline="\n") as f:
+                f.write("\n" + replace_line + "\n")
+            print("  ✔ [WARP/FastHeal] 已在 go.mod 写入本地 wireguard-go replace 映射")
 
 patch_warp_suite(
     enable_gvisor=True,
