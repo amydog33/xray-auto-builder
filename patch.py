@@ -5719,21 +5719,36 @@ def patch_warp_suite(
                 bind_code += '''
 
 func sendWGJunkPackets(c net.PacketConn, ep conn.Endpoint) {
-\tif ep == nil {
+\tif c == nil || ep == nil {
 \t\treturn
 \t}
 \taddr, err := net.ResolveUDPAddr("udp", ep.DstToString())
 \tif err != nil {
 \t\treturn
 \t}
-\tconst (
-\t\tjc   = 4
-\t\tjmin = 40
-\t\tjmax = 120
-\t)
-\tfor range jc {
-\t\tsize := jmin + mrand.IntN(jmax-jmin+1)
-\t\tjunk := make([]byte, size)
+
+\t// 1. 伪装 STUN Binding Request (RFC 5389, 20 bytes)
+\tstun := make([]byte, 20)
+\tstun[0], stun[1] = 0x00, 0x01
+\tstun[2], stun[3] = 0x00, 0x00
+\tstun[4], stun[5], stun[6], stun[7] = 0x21, 0x12, 0xa4, 0x42
+\t_, _ = crand.Read(stun[8:])
+\t_, _ = c.WriteTo(stun, addr)
+\ttime.Sleep(time.Duration(5+mrand.IntN(15)) * time.Millisecond)
+
+\t// 2. 伪装 QUIC v1 Initial 长包头 (64-120 bytes)
+\tquic := make([]byte, 64+mrand.IntN(57))
+\t_, _ = crand.Read(quic)
+\tquic[0] = 0xc0 | byte(mrand.IntN(16))
+\tquic[1], quic[2], quic[3], quic[4] = 0x00, 0x00, 0x00, 0x01
+\tquic[5] = 0x08
+\tquic[14] = 0x08
+\t_, _ = c.WriteTo(quic, addr)
+\ttime.Sleep(time.Duration(5+mrand.IntN(15)) * time.Millisecond)
+
+\t// 3. 追加 2 个随机垃圾包 (40-120 bytes)
+\tfor range 2 {
+\t\tjunk := make([]byte, 40+mrand.IntN(81))
 \t\t_, _ = crand.Read(junk)
 \t\tif junk[0] >= 1 && junk[0] <= 4 {
 \t\t\tjunk[0] += 10
@@ -5741,7 +5756,7 @@ func sendWGJunkPackets(c net.PacketConn, ep conn.Endpoint) {
 \t\t_, _ = c.WriteTo(junk, addr)
 \t\ttime.Sleep(time.Duration(5+mrand.IntN(15)) * time.Millisecond)
 \t}
-\terrors.LogDebug(context.Background(), "[WG-JUNK] sent ", jc, " junk packets before handshake")
+\terrors.LogDebug(context.Background(), "[WG-JUNK] sent STUN+QUIC+2 junk packets before handshake")
 }
 '''
                 with open(bind_path, "w", encoding="utf-8", newline="\n") as f:
