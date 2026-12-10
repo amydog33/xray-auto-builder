@@ -5401,15 +5401,17 @@ func dialOpenVPNSessionCore(serverDest net.Destination, dialer internet.Dialer, 
     print("  ✔ [Go Mod] 已同步 gVisor 与全协议依赖树")
 
 # =========================================================================
-# 8. WARP / WireGuard 性能与稳定性综合补丁
-#    (gVisor TCP 调优 + PR #7372 + 默认 25s KeepAlive + 握手超时自动换端口)
+# 8. WARP / WireGuard 性能、稳定性与伪装综合补丁
+#    (gVisor TCP 调优 + PR #7372 + 默认 15s KeepAlive + 统一 bind.go 增强套件)
 # =========================================================================
 def patch_warp_suite(
     enable_gvisor=True,
     enable_pr7372=True,
     enable_keepalive=True,
-	enable_junk=True,
     enable_rebind=True,
+    enable_junk=True,
+    enable_udpbuf=True,
+    enable_obfs=True,
 ):
     import os
     import re
@@ -5500,7 +5502,7 @@ def patch_warp_suite(
     if not os.path.exists(wg_dir):
         return
 
-    # 8.3 原生 WireGuard 节点默认注入 25s KeepAlive (防 v2rayN 闲置断连)
+    # 8.3 原生 WireGuard 节点默认注入 15s KeepAlive (防 v2rayN 闲置断连)
     if enable_keepalive:
         patched_ka = False
         ka_pattern = re.compile(
@@ -5530,27 +5532,46 @@ def patch_warp_suite(
                 with open(fpath, "w", encoding="utf-8", newline="\n") as f:
                     f.write(new_code)
                 patched_ka = True
-                print(f"  ✔ [WARP/KeepAlive] 已在 {fpath} 注入默认 25s KeepAlive")
+                print(f"  ✔ [WARP/KeepAlive] 已在 {fpath} 注入默认 15s KeepAlive")
         if not patched_ka:
             print("  ⚠ [WARP/KeepAlive] 未匹配到 KeepAlive 拼接逻辑，请检查 proxy/wireguard 源码")
 
-   # 8.4 握手重试与断流恢复握手时自动热切本地 UDP 端口 ([WG-REBIND])
-    if enable_rebind:
+    # 8.4 统一 WireGuard bind.go 增强套件 ([WG-BIND-SUITE])
+    #     集成：被动换端口自愈 + 握手前伪装 + 4MB UDP 缓冲 + 主动端口漫游 + 伴随噪声 + 心跳后置抖动
+    if any((enable_rebind, enable_junk, enable_udpbuf, enable_obfs)):
         bind_path = os.path.join(wg_dir, "bind.go")
         if os.path.exists(bind_path):
             with open(bind_path, "r", encoding="utf-8") as f:
                 bind_code = f.read()
-            if "[WG-REBIND]" in bind_code:
-                print(f"  ✔ [WARP/Rebind] {bind_path} 已包含补丁 (幂等跳过)")
+
+            if "[WG-BIND-SUITE]" in bind_code:
+                print(f"  ✔ [WARP/BindSuite] {bind_path} 已包含统一补丁 (幂等跳过)")
             else:
-                bind_replacements = [
+                if any(m in bind_code for m in ("[WG-REBIND]", "[WG-JUNK]", "tuneWGUDPBuf", "[WG-OBFS]")):
+                    raise RuntimeError(
+                        f"❌ {bind_path} 含有旧版零散补丁，请先执行 `git checkout -- {bind_path}` 还原后再运行 patch.py"
+                    )
+
+                for imp in ['\tcrand "crypto/rand"', '\tmrand "math/rand/v2"', '\t"time"']:
+                    pkg = imp.split('"')[1]
+                    if f'"{pkg}"' not in bind_code:
+                        bind_code = bind_code.replace("import (\n", "import (\n" + imp + "\n", 1)
+
+                replacements = [
                     (
-                        '\t"sync"\n\t"syscall"',
-                        '\t"sync"\n\t"syscall"\n\t"time"',
-                    ),
-                    (
-                        '\tnet.PacketConn\n\tcloseCh chan struct{}\n\tmu      sync.Mutex\n}',
-                        '\tnet.PacketConn\n\tcloseCh    chan struct{}\n\tmu         sync.Mutex\n\thsStreak   int\n\trebinding  bool\n\tlastRebind time.Time\n\tlastRx     time.Time\n}',
+                        "\tnet.PacketConn\n\tcloseCh chan struct{}\n\tmu      sync.Mutex\n}",
+                        "\tnet.PacketConn\n"
+                        "\tcloseCh        chan struct{}\n"
+                        "\tmu             sync.Mutex\n"
+                        "\thsStreak       int\n"
+                        "\trebinding      bool\n"
+                        "\tlastRebind     time.Time\n"
+                        "\tlastRx         time.Time\n"
+                        "\tlastNoiseAt    time.Time\n"
+                        "\tnextNoiseDelay time.Duration\n"
+                        "\tlastRoamAt     time.Time\n"
+                        "\tnextRoamDelay  time.Duration\n"
+                        "}",
                     ),
                     (
                         '''\tb.PacketConn = c
@@ -5579,13 +5600,18 @@ def patch_warp_suite(
 \t\t\t\t\tcontinue
 \t\t\t\t}
 \t\t\t\tif n > 3 {''',
-                        '''\tb.PacketConn = c
+                        '''\ttuneWGUDPBuf(c)
+\tb.PacketConn = c
 \tch := make(chan struct{})
 \tb.closeCh = ch
 \tb.hsStreak = 0
 \tb.rebinding = false
 \tb.lastRebind = time.Time{}
 \tb.lastRx = time.Time{}
+\tb.lastNoiseAt = time.Time{}
+\tb.nextNoiseDelay = 0
+\tb.lastRoamAt = time.Time{}
+\tb.nextRoamDelay = 0
 
 \treturn []conn.ReceiveFunc{
 \t\tfunc(bufs [][]byte, sizes []int, eps []conn.Endpoint) (n int, err error) {
@@ -5634,11 +5660,12 @@ def patch_warp_suite(
 
 \tif c == nil {''',
                         '''func (b *bind) Send(bufs [][]byte, ep conn.Endpoint) (err error) {
+\t// [WG-BIND-SUITE]
 \tb.mu.Lock()
 \tc := b.PacketConn
 \tneedRebind := false
 \tisHandshake := len(bufs) > 0 && len(bufs[0]) == 148 && bufs[0][0] == 1
-\tif c != nil && isHandshake && !b.rebinding {
+\tif wgEnableRebind && c != nil && isHandshake && !b.rebinding {
 \t\tnow := time.Now()
 \t\tb.hsStreak++
 \t\tif b.hsStreak >= 2 && now.Sub(b.lastRebind) >= 10*time.Second {
@@ -5652,143 +5679,221 @@ def patch_warp_suite(
 \tb.mu.Unlock()
 
 \tif needRebind {
-\t\trebindCtx := context.Background()
-\t\tif ctx != nil {
-\t\t\trebindCtx = context.WithoutCancel(ctx)
-\t\t}
-\t\tnewConn, rerr := b.listenFunc(rebindCtx)
-\t\tb.mu.Lock()
-\t\tb.rebinding = false
-\t\tif rerr == nil && b.PacketConn != nil {
-\t\t\toldConn := b.PacketConn
-\t\t\tb.PacketConn = newConn
+\t\tif newConn, rerr := b.swapLocalUDP(ctx, "[WG-REBIND] handshake recovery, switched to new local UDP port"); rerr == nil && newConn != nil {
 \t\t\tc = newConn
-\t\t\tb.mu.Unlock()
-\t\t\t_ = oldConn.Close()
-\t\t\terrors.LogWarning(context.Background(), "[WG-REBIND] handshake recovery, switched to new local UDP port")
-\t\t} else {
-\t\t\tb.mu.Unlock()
-\t\t\tif newConn != nil {
-\t\t\t\t_ = newConn.Close()
-\t\t\t}
-\t\t\tif rerr != nil {
-\t\t\t\terrors.LogWarningInner(context.Background(), rerr, "[WG-REBIND] rebind failed")
-\t\t\t}
 \t\t}
+\t}
+\tif wgEnableJunk && c != nil && isHandshake {
+\t\tsendWGHandshakeJunk(c, ep)
 \t}
 
 \tif c == nil {''',
                     ),
                 ]
-                ok = True
-                for idx, (old, new) in enumerate(bind_replacements, 1):
-                    if old in bind_code:
-                        bind_code = bind_code.replace(old, new, 1)
-                    else:
-                        ok = False
-                        print(f"  ⚠ [WARP/Rebind] 第 {idx} 处锚点未匹配，请检查 {bind_path}")
-                if ok:
-                    with open(bind_path, "w", encoding="utf-8", newline="\n") as f:
-                        f.write(bind_code)
-                    print(f"  ✔ [WARP/Rebind] 已在 {bind_path} 注入握手安全换端口补丁")
-    # 8.5 握手前随机垃圾包混淆 ([WG-JUNK]，适配 WARP / AmneziaWG 思路)
-    if enable_junk:
-        bind_path = os.path.join(wg_dir, "bind.go")
-        if os.path.exists(bind_path):
-            with open(bind_path, "r", encoding="utf-8") as f:
-                bind_code = f.read()
-            if "[WG-JUNK]" in bind_code:
-                print(f"  ✔ [WARP/Junk] {bind_path} 已包含补丁 (幂等跳过)")
-            else:
-                for imp in ['\tcrand "crypto/rand"', '\tmrand "math/rand/v2"', '\t"time"']:
-                    pkg = imp.split('"')[1]
-                    if f'"{pkg}"' not in bind_code:
-                        bind_code = bind_code.replace("import (\n", "import (\n" + imp + "\n", 1)
 
-                anchor = "\tif c == nil {"
-                junk_hook = (
-                    "\tif c != nil && len(bufs) > 0 && len(bufs[0]) == 148 && bufs[0][0] == 1 {\n"
-                    "\t\tsendWGJunkPackets(c, ep)\n"
-                    "\t}\n\n"
-                    + anchor
-                )
-                if anchor not in bind_code:
-                    raise RuntimeError(f"❌ [WARP/Junk] 未在 {bind_path} 找到锚点: {anchor}")
+                for idx, (old, new) in enumerate(replacements, 1):
+                    if old not in bind_code:
+                        raise RuntimeError(f"❌ [WARP/BindSuite] 第 {idx} 处锚点未匹配，请检查 {bind_path}")
+                    bind_code = bind_code.replace(old, new, 1)
 
-                bind_code = bind_code.replace(anchor, junk_hook, 1)
-                bind_code += '''
+                # 将 Send 内部（reserved 写入之后）的 c.WriteTo(...) 替换为 b.writeWGPacket(...)
+                send_start = bind_code.find("func (b *bind) Send(")
+                next_func = bind_code.find("\nfunc ", send_start + 1)
+                send_end = len(bind_code) if next_func == -1 else next_func
+                send_body = bind_code[send_start:send_end]
+                if "c.WriteTo(" not in send_body:
+                    raise RuntimeError(f"❌ [WARP/BindSuite] 未在 {bind_path} 的 Send 函数中找到 c.WriteTo 调用")
+                send_body = send_body.replace("c.WriteTo(", "b.writeWGPacket(c, ", 1)
+                bind_code = bind_code[:send_start] + send_body + bind_code[send_end:]
 
-func sendWGJunkPackets(c net.PacketConn, ep conn.Endpoint) {
-\tif c == nil || ep == nil {
+                go_bool = lambda v: "true" if v else "false"
+                bind_code += f'''
+
+const (
+\twgEnableRebind = {go_bool(enable_rebind)}
+\twgEnableJunk   = {go_bool(enable_junk)}
+\twgEnableUDPBuf = {go_bool(enable_udpbuf)}
+\twgEnableObfs   = {go_bool(enable_obfs)}
+)
+
+func tuneWGUDPBuf(c net.PacketConn) {{
+\tif !wgEnableUDPBuf || c == nil {{
 \t\treturn
-\t}
-\taddr, err := net.ResolveUDPAddr("udp", ep.DstToString())
-\tif err != nil {
-\t\treturn
-\t}
+\t}}
+\ttype bufSetter interface {{
+\t\tSetReadBuffer(int) error
+\t\tSetWriteBuffer(int) error
+\t}}
+\tif s, ok := c.(bufSetter); ok {{
+\t\t_ = s.SetReadBuffer(4 * 1024 * 1024)
+\t\t_ = s.SetWriteBuffer(4 * 1024 * 1024)
+\t}}
+}}
 
-\t// 1. 伪装 STUN Binding Request (RFC 5389, 20 bytes)
+func buildSTUNPacket() []byte {{
 \tstun := make([]byte, 20)
 \tstun[0], stun[1] = 0x00, 0x01
-\tstun[2], stun[3] = 0x00, 0x00
 \tstun[4], stun[5], stun[6], stun[7] = 0x21, 0x12, 0xa4, 0x42
 \t_, _ = crand.Read(stun[8:])
-\t_, _ = c.WriteTo(stun, addr)
-\ttime.Sleep(time.Duration(5+mrand.IntN(15)) * time.Millisecond)
+\treturn stun
+}}
 
-\t// 2. 伪装 QUIC v1 Initial 长包头 (64-120 bytes)
-\tquic := make([]byte, 1200+mrand.IntN(80))
+func buildQUICPacket(fullInitial bool) []byte {{
+\tsize := 48 + mrand.IntN(128)
+\tif fullInitial {{
+\t\tsize = 1200 + mrand.IntN(80)
+\t}}
+\tquic := make([]byte, size)
 \t_, _ = crand.Read(quic)
 \tquic[0] = 0xc0 | byte(mrand.IntN(16))
-\tquic[1], quic[2], quic[3], quic[4] = 0x00, 0x00, 0x00, 0x01
-\tquic[5] = 0x08
-\tquic[14] = 0x08
-\t_, _ = c.WriteTo(quic, addr)
+\tif fullInitial {{
+\t\tquic[1], quic[2], quic[3], quic[4] = 0x00, 0x00, 0x00, 0x01
+\t\tquic[5] = 0x08
+\t\tquic[14] = 0x08
+\t}}
+\treturn quic
+}}
+
+func sendWGHandshakeJunk(c net.PacketConn, ep conn.Endpoint) {{
+\tif c == nil || ep == nil {{
+\t\treturn
+\t}}
+\taddr, err := net.ResolveUDPAddr("udp", ep.DstToString())
+\tif err != nil {{
+\t\treturn
+\t}}
+\t_, _ = c.WriteTo(buildSTUNPacket(), addr)
 \ttime.Sleep(time.Duration(5+mrand.IntN(15)) * time.Millisecond)
 
-\t// 3. 追加 2 个随机垃圾包 (40-120 bytes)
-\tfor range 2 {
+\t_, _ = c.WriteTo(buildQUICPacket(true), addr)
+\ttime.Sleep(time.Duration(5+mrand.IntN(15)) * time.Millisecond)
+
+\tfor range 2 {{
 \t\tjunk := make([]byte, 40+mrand.IntN(81))
 \t\t_, _ = crand.Read(junk)
-\t\tif junk[0] >= 1 && junk[0] <= 4 {
+\t\tif junk[0] >= 1 && junk[0] <= 4 {{
 \t\t\tjunk[0] += 10
-\t\t}
+\t\t}}
 \t\t_, _ = c.WriteTo(junk, addr)
 \t\ttime.Sleep(time.Duration(5+mrand.IntN(15)) * time.Millisecond)
-\t}
+\t}}
 \terrors.LogDebug(context.Background(), "[WG-JUNK] sent STUN+QUIC+2 junk packets before handshake")
-}
+}}
+
+func sendSingleWGNoise(c net.PacketConn, addr net.Addr) {{
+\tif c == nil || addr == nil {{
+\t\treturn
+\t}}
+\tif mrand.IntN(2) == 0 {{
+\t\t_, _ = c.WriteTo(buildSTUNPacket(), addr)
+\t}} else {{
+\t\t_, _ = c.WriteTo(buildQUICPacket(false), addr)
+\t}}
+}}
+
+func (b *bind) swapLocalUDP(ctx context.Context, logMsg string) (net.PacketConn, error) {{
+\trebindCtx := context.Background()
+\tif ctx != nil {{
+\t\trebindCtx = context.WithoutCancel(ctx)
+\t}}
+\tnewConn, rerr := b.listenFunc(rebindCtx)
+\tb.mu.Lock()
+\tb.rebinding = false
+\tif rerr == nil && b.PacketConn != nil {{
+\t\toldConn := b.PacketConn
+\t\ttuneWGUDPBuf(newConn)
+\t\tb.PacketConn = newConn
+\t\tb.lastRebind = time.Now()
+\t\tb.mu.Unlock()
+\t\t_ = oldConn.Close()
+\t\terrors.LogWarning(context.Background(), logMsg)
+\t\treturn newConn, nil
+\t}}
+\tb.mu.Unlock()
+\tif newConn != nil {{
+\t\t_ = newConn.Close()
+\t}}
+\tif rerr != nil {{
+\t\terrors.LogWarningInner(context.Background(), rerr, "[WG-REBIND] rebind failed")
+\t}}
+\treturn nil, rerr
+}}
+
+func (b *bind) writeWGPacket(c net.PacketConn, p []byte, addr net.Addr) (int, error) {{
+\tif wgEnableObfs && len(p) > 0 && p[0] == 4 {{
+\t\t// 32 字节心跳包此时已由 Xray 写入 reserved，做 0-8s 随机抖动
+\t\tif len(p) == 32 {{
+\t\t\tpktCopy := make([]byte, len(p))
+\t\t\tcopy(pktCopy, p)
+\t\t\tjitter := time.Duration(mrand.IntN(8001)) * time.Millisecond
+\t\t\tgo func(data []byte, d time.Duration, dst net.Addr) {{
+\t\t\t\ttime.Sleep(d)
+\t\t\t\tb.mu.Lock()
+\t\t\t\tcur := b.PacketConn
+\t\t\t\tb.mu.Unlock()
+\t\t\t\tif cur != nil {{
+\t\t\t\t\t_, _ = cur.WriteTo(data, dst)
+\t\t\t\t}}
+\t\t\t}}(pktCopy, jitter, addr)
+\t\t\treturn len(p), nil
+\t\t}}
+\t\tb.maybeSendWGNoise(addr)
+\t\tb.maybeActiveWGRoam(addr)
+\t}}
+\treturn c.WriteTo(p, addr)
+}}
+
+func (b *bind) maybeSendWGNoise(addr net.Addr) {{
+\tnow := time.Now()
+\tb.mu.Lock()
+\tif b.nextNoiseDelay == 0 {{
+\t\tb.lastNoiseAt = now
+\t\tb.nextNoiseDelay = time.Duration(20+mrand.IntN(26)) * time.Second
+\t\tb.mu.Unlock()
+\t\treturn
+\t}}
+\tif now.Sub(b.lastNoiseAt) < b.nextNoiseDelay {{
+\t\tb.mu.Unlock()
+\t\treturn
+\t}}
+\tb.lastNoiseAt = now
+\tb.nextNoiseDelay = time.Duration(20+mrand.IntN(26)) * time.Second
+\tc := b.PacketConn
+\tb.mu.Unlock()
+
+\tgo sendSingleWGNoise(c, addr)
+}}
+
+func (b *bind) maybeActiveWGRoam(addr net.Addr) {{
+\tnow := time.Now()
+\tb.mu.Lock()
+\tif b.nextRoamDelay == 0 {{
+\t\tb.lastRoamAt = now
+\t\tb.nextRoamDelay = time.Duration(300+mrand.IntN(301)) * time.Second
+\t\tb.mu.Unlock()
+\t\treturn
+\t}}
+\tif b.rebinding || now.Sub(b.lastRoamAt) < b.nextRoamDelay || now.Sub(b.lastRebind) < 60*time.Second {{
+\t\tb.mu.Unlock()
+\t\treturn
+\t}}
+\tb.rebinding = true
+\tb.lastRoamAt = now
+\tb.nextRoamDelay = time.Duration(300+mrand.IntN(301)) * time.Second
+\tctx := b.ctx
+\tb.mu.Unlock()
+
+\tgo func() {{
+\t\tif newConn, rerr := b.swapLocalUDP(ctx, "[WG-ROAM] active port roaming completed"); rerr == nil && newConn != nil {{
+\t\t\tsendSingleWGNoise(newConn, addr)
+\t\t}}
+\t}}()
+}}
 '''
                 with open(bind_path, "w", encoding="utf-8", newline="\n") as f:
                     f.write(bind_code)
-                print(f"  ✔ [WARP/Junk] 已在 {bind_path} 注入握手前垃圾包混淆补丁")
+                print(f"  ✔ [WARP/BindSuite] 已在 {bind_path} 注入统一增强套件 (Rebind/Junk/UDPBuf/Roam/Noise/Jitter)")
 
-    # 8.6 WireGuard 本地 UDP 缓冲区扩容至 4MB ([WG-UDPBUF])
-    bind_path = os.path.join(wg_dir, "bind.go")
-    if os.path.exists(bind_path):
-        with open(bind_path, "r", encoding="utf-8") as f:
-            bind_code = f.read()
-        if "tuneWGUDPBuf" in bind_code:
-            print(f"  ✔ [WARP/UDPBuf] {bind_path} 已包含补丁 (幂等跳过)")
-        else:
-            bind_code = bind_code.replace("\tb.PacketConn = c\n", "\ttuneWGUDPBuf(c)\n\tb.PacketConn = c\n", 1)
-            bind_code = bind_code.replace("\t\t\tb.PacketConn = newConn\n", "\t\t\ttuneWGUDPBuf(newConn)\n\t\t\tb.PacketConn = newConn\n", 1)
-            bind_code += '''
-
-func tuneWGUDPBuf(c net.PacketConn) {
-\ttype bufSetter interface {
-\t\tSetReadBuffer(int) error
-\t\tSetWriteBuffer(int) error
-\t}
-\tif s, ok := c.(bufSetter); ok {
-\t\t_ = s.SetReadBuffer(4 * 1024 * 1024)
-\t\t_ = s.SetWriteBuffer(4 * 1024 * 1024)
-\t}
-}
-'''
-            with open(bind_path, "w", encoding="utf-8", newline="\n") as f:
-                f.write(bind_code)
-            print(f"  ✔ [WARP/UDPBuf] 已在 {bind_path} 注入 4MB UDP 缓冲区扩容补丁")
 
 patch_warp_suite(
     enable_gvisor=True,
@@ -5796,6 +5901,8 @@ patch_warp_suite(
     enable_keepalive=True,
     enable_rebind=True,
     enable_junk=True,
+    enable_udpbuf=True,
+    enable_obfs=True,
 )
 
 print("🎉 Xray 核心所有定制补丁注入完成！请执行编译即可。")
