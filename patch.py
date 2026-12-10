@@ -5737,7 +5737,7 @@ func sendWGJunkPackets(c net.PacketConn, ep conn.Endpoint) {
 \ttime.Sleep(time.Duration(5+mrand.IntN(15)) * time.Millisecond)
 
 \t// 2. 伪装 QUIC v1 Initial 长包头 (64-120 bytes)
-\tquic := make([]byte, 64+mrand.IntN(57))
+\tquic := make([]byte, 1200+mrand.IntN(80))
 \t_, _ = crand.Read(quic)
 \tquic[0] = 0xc0 | byte(mrand.IntN(16))
 \tquic[1], quic[2], quic[3], quic[4] = 0x00, 0x00, 0x00, 0x01
