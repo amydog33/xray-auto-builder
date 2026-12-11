@@ -372,10 +372,21 @@ func notifyHUD(tag string, dest string) {
     else:
         print("  ✔ [HUD] 广播钩子已存在 (幂等跳过)")
 
+
 # =========================================================================
-# 6. 注入 VPNGate 严格协议隔离主引擎
-#    (SSL-UDP 仅走 UDP 且禁回落 TCP；纯 SSL 仅走 TCP；UDP/TCP 业务严格隔离)
+# 6. 注入跨层漫游信号 & VPNGate 严格协议隔离主引擎
+#    (SSL-UDP 仅走 UDP 且禁回落 TCP；纯 SSL 仅走 TCP；支持外层漫游双活预热热切)
 # =========================================================================
+if os.path.exists("common/errors"):
+    with open("common/errors/wg_roam_signal.go", "w", encoding="utf-8", newline="\n") as f:
+        f.write(
+            "package errors\n\n"
+            'import "sync/atomic"\n\n'
+            "// WGRoamGen 在 WireGuard 切换本地 UDP 端口时递增，供内层隧道触发预热热切\n"
+            "var WGRoamGen atomic.Uint64\n"
+        )
+    print("  ✔ [CrossLayer] 已注入跨层漫游信号 common/errors/wg_roam_signal.go")
+
 socks_dir = "proxy/socks"
 if os.path.exists(socks_dir):
     vg_file = os.path.join(socks_dir, "vpngate_sstp.go")
@@ -567,9 +578,9 @@ func (u *seUDPAccel) isReady() bool {
 	if u == nil || u.closed.Load() || !u.ready.Load() {
 		return false
 	}
-	limit := 25 * time.Second
+	limit := 12 * time.Second
 	if u.fastDetect {
-		limit = 15 * time.Second
+		limit = 10 * time.Second
 	}
 	return time.Now().UnixNano()-u.lastRxNano.Load() < int64(limit)
 }
@@ -752,6 +763,8 @@ type sstpSession struct {
 	seTxRR           atomic.Uint64
 	seUDP            *seUDPAccel
 	seUDPOnly        bool
+	seRoamGen        uint64
+	seRetiring       atomic.Bool
 
 	dotMu   sync.Mutex
 	dotConn *tls.Conn
@@ -2471,10 +2484,10 @@ func (sess *sstpSession) startSEUDPAccel(connCtx context.Context, serverDest net
 		}
 
 		kaInterval := 600 * time.Millisecond
-		kaTimeout := 25 * time.Second
+		kaTimeout := 12 * time.Second
 		if u.fastDetect {
 			kaInterval = 500 * time.Millisecond
-			kaTimeout = 15 * time.Second
+			kaTimeout = 10 * time.Second
 		}
 
 		ticker := time.NewTicker(kaInterval)
@@ -2488,7 +2501,9 @@ func (sess *sstpSession) startSEUDPAccel(connCtx context.Context, serverDest net
 					return
 				}
 				if u.ready.Load() && time.Now().UnixNano()-u.lastRxNano.Load() > int64(kaTimeout) {
-					errors.LogWarning(context.Background(), fmt.Sprintf("[VPNGate-SSL-UDP] UDP 连续 %v 无响应，断开会话 (%s)", kaTimeout, sess.seSlotKey))
+					if !sess.seRetiring.Load() {
+						errors.LogWarning(context.Background(), fmt.Sprintf("[VPNGate-SSL-UDP] UDP 连续 %v 无响应，断开会话 (%s)", kaTimeout, sess.seSlotKey))
+					}
 					u.close()
 					if sess.seUDPOnly && sess.markDead != nil {
 						sess.markDead()
@@ -2779,21 +2794,100 @@ func (sess *sstpSession) dialSoftEtherAdditionalPipe(serverDest net.Destination,
 	return true
 }
 
+func (sess *sstpSession) startSERoamPrewarmWatcher(serverDest net.Destination, dialer internet.Dialer, baseKey, slotKey string) {
+	if !sess.isSoftEther {
+		return
+	}
+	go func() {
+		ticker := time.NewTicker(500 * time.Millisecond)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-sess.dead:
+				return
+			case <-ticker.C:
+				if sess.seRetiring.Load() || !isAlive(sess) {
+					return
+				}
+				curGen := errors.WGRoamGen.Load()
+				if curGen == sess.seRoamGen {
+					continue
+				}
+				// 等待 1.2s 让外层 WireGuard 在新端口完成 Rekey 握手与 0 延迟确认
+				select {
+				case <-time.After(1200 * time.Millisecond):
+				case <-sess.dead:
+					return
+				}
+				if sess.seRetiring.Load() || !isAlive(sess) {
+					return
+				}
+				var newSess *sstpSession
+				var err error
+				for attempt := 0; attempt < 2; attempt++ {
+					if sess.seRetiring.Load() || !isAlive(sess) {
+						return
+					}
+					newSess, _, err = dialSoftEtherNativeSessionEx(serverDest, dialer, baseKey, slotKey, sess.seActivePort, sess.seUDPOnly, false)
+					if err == nil && newSess != nil {
+						break
+					}
+					errors.LogWarning(context.Background(), fmt.Sprintf("[VPNGate-HotSwap] 漫游后新隧道预热失败 (第%d次): %v", attempt+1, err))
+					select {
+					case <-time.After(2 * time.Second):
+					case <-sess.dead:
+						return
+					}
+				}
+				if err != nil || newSess == nil {
+					sess.seRoamGen = errors.WGRoamGen.Load()
+					continue
+				}
+				sessMu.Lock()
+				cur := sessPool[slotKey]
+				if cur == sess || cur == nil || !isAlive(cur) {
+					sessPool[slotKey] = newSess
+					fastSessMap.Store(slotKey, newSess)
+					sessMu.Unlock()
+				} else {
+					sessMu.Unlock()
+					newSess.markDead()
+					return
+				}
+				sess.seRetiring.Store(true)
+				errors.LogWarning(context.Background(), fmt.Sprintf("[VPNGate-HotSwap] 检测到外层漫游，新隧道已预热并无缝接管 (%s) | 旧隧道 18s 后静默回收", slotKey))
+				// 旧隧道继续承载在途流量 18s（抢在 +35s 服务端看门狗之前主动平滑回收）
+				time.AfterFunc(18*time.Second, func() {
+					if sess.markDead != nil {
+						sess.markDead()
+					}
+				})
+				return
+			}
+		}
+	}()
+}
+
 func dialSoftEtherNativeSession(serverDest net.Destination, dialer internet.Dialer, baseKey, slotKey string, knownPort net.Port, enableUDP bool) (*sstpSession, net.Port, error) {
-	sess, port, err := dialSoftEtherNativeSessionWithHub(serverDest, dialer, baseKey, slotKey, knownPort, enableUDP, "VPNGATE")
+	return dialSoftEtherNativeSessionEx(serverDest, dialer, baseKey, slotKey, knownPort, enableUDP, true)
+}
+
+func dialSoftEtherNativeSessionEx(serverDest net.Destination, dialer internet.Dialer, baseKey, slotKey string, knownPort net.Port, enableUDP bool, autoBind bool) (*sstpSession, net.Port, error) {
+	sess, port, err := dialSoftEtherNativeSessionWithHub(serverDest, dialer, baseKey, slotKey, knownPort, enableUDP, "VPNGATE", autoBind)
 	if err != nil && strings.Contains(err.Error(), "阶段[1-TLS]") && strings.Contains(err.Error(), "deadline exceeded") {
 		errors.LogInfo(context.Background(), fmt.Sprintf("[VPNGate-SSL] %s 首次 TLS 超时（可能受前置握手延迟影响），立即补拨重试 1 次", serverDest.String()))
-		sess, port, err = dialSoftEtherNativeSessionWithHub(serverDest, dialer, baseKey, slotKey, knownPort, enableUDP, "VPNGATE")
+		sess, port, err = dialSoftEtherNativeSessionWithHub(serverDest, dialer, baseKey, slotKey, knownPort, enableUDP, "VPNGATE", autoBind)
 	}
 	if err != nil && strings.Contains(err.Error(), "server error 8") {
 		errors.LogInfo(context.Background(), fmt.Sprintf("[VPNGate-SSL] %s 未找到 Hub VPNGATE，自动改用默认 Hub VPN 重试", serverDest.String()))
-		return dialSoftEtherNativeSessionWithHub(serverDest, dialer, baseKey, slotKey, port, enableUDP, "VPN")
+		return dialSoftEtherNativeSessionWithHub(serverDest, dialer, baseKey, slotKey, port, enableUDP, "VPN", autoBind)
 	}
 	return sess, port, err
 }
 
-func dialSoftEtherNativeSessionWithHub(serverDest net.Destination, dialer internet.Dialer, baseKey, slotKey string, knownPort net.Port, enableUDP bool, hubName string) (*sstpSession, net.Port, error) {
+func dialSoftEtherNativeSessionWithHub(serverDest net.Destination, dialer internet.Dialer, baseKey, slotKey string, knownPort net.Port, enableUDP bool, hubName string, autoBind bool) (*sstpSession, net.Port, error) {
 	bgCtx := context.Background()
+	roamGen := errors.WGRoamGen.Load()
 	connCtx, connCancel := context.WithCancel(bgCtx)
 	var handshakeSucceeded atomic.Bool
 	defer func() {
@@ -3014,6 +3108,7 @@ func dialSoftEtherNativeSessionWithHub(serverDest net.Destination, dialer intern
 		sePipes:      []*sePipe{initPipe},
 		seUDP:        udpAccel,
 		seUDPOnly:    enableUDP,
+		seRoamGen:    roamGen,
 	}
 	sess.gwMAC.Store(defaultGW)
 
@@ -3397,7 +3492,10 @@ func dialSoftEtherNativeSessionWithHub(serverDest net.Destination, dialer intern
 
 	handshakeSucceeded.Store(true)
 	slotBackoff.Delete(slotKey)
-	bindSlotSession(baseKey, slotKey, sess)
+	if autoBind {
+		bindSlotSession(baseKey, slotKey, sess)
+	}
+	sess.startSERoamPrewarmWatcher(serverDest, dialer, baseKey, slotKey)
 	return sess, activePort, nil
 }
 
@@ -5826,6 +5924,7 @@ func (b *bind) swapLocalUDP(ctx context.Context, logMsg string) (net.PacketConn,
 \t\t\ttime.Sleep(5 * time.Second)
 \t\t\t_ = oc.Close()
 \t\t}(oldConn)
+\t\terrors.WGRoamGen.Add(1)
 \t\terrors.LogWarning(context.Background(), logMsg)
 \t\treturn newConn, nil
 \t}
