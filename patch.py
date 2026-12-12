@@ -578,9 +578,9 @@ func (u *seUDPAccel) isReady() bool {
 	if u == nil || u.closed.Load() || !u.ready.Load() {
 		return false
 	}
-	limit := 12 * time.Second
+	limit := 20 * time.Second
 	if u.fastDetect {
-		limit = 10 * time.Second
+		limit = 18 * time.Second
 	}
 	return time.Now().UnixNano()-u.lastRxNano.Load() < int64(limit)
 }
@@ -2484,10 +2484,10 @@ func (sess *sstpSession) startSEUDPAccel(connCtx context.Context, serverDest net
 		}
 
 		kaInterval := 600 * time.Millisecond
-		kaTimeout := 12 * time.Second
+		kaTimeout := 20 * time.Second
 		if u.fastDetect {
 			kaInterval = 500 * time.Millisecond
-			kaTimeout = 10 * time.Second
+			kaTimeout = 18 * time.Second
 		}
 
 		ticker := time.NewTicker(kaInterval)
@@ -2813,9 +2813,14 @@ func (sess *sstpSession) startSERoamPrewarmWatcher(serverDest net.Destination, d
 				if curGen == sess.seRoamGen {
 					continue
 				}
-				// 等待 1.2s 让外层 WireGuard 在新端口完成 Rekey 握手与 0 延迟确认
+				// 主隧道已失活时直接让常规重连接管，禁止 HotSwap 并发抢通道
+				if sess.seUDPOnly && (sess.seUDP == nil || !sess.seUDP.isReady()) {
+					sess.seRoamGen = curGen
+					continue
+				}
+				// 等待 1.5s 让外层 WireGuard 在新端口完成 Rekey 握手与确认
 				select {
-				case <-time.After(1200 * time.Millisecond):
+				case <-time.After(1500 * time.Millisecond):
 				case <-sess.dead:
 					return
 				}
@@ -2824,7 +2829,7 @@ func (sess *sstpSession) startSERoamPrewarmWatcher(serverDest net.Destination, d
 				}
 				var newSess *sstpSession
 				var err error
-				for attempt := 0; attempt < 2; attempt++ {
+				for attempt := 0; attempt < 1; attempt++ {
 					if sess.seRetiring.Load() || !isAlive(sess) {
 						return
 					}
@@ -5788,13 +5793,15 @@ def patch_warp_suite(
 \tb.mu.Lock()
 \tc := b.PacketConn
 \tneedRebind := false
+\tnotifyRoam := false
 \trebindReason := ""
 \tisHandshake := len(bufs) > 0 && len(bufs[0]) == 148 && bufs[0][0] == 1
 \tif c != nil && isHandshake && !b.rebinding {
 \t\tnow := time.Now()
 \t\tb.hsStreak++
-\t\tif wgEnableRebind && b.hsStreak >= 2 && now.Sub(b.lastRebind) >= 10*time.Second {
+\t\tif wgEnableRebind && b.hsStreak >= 2 && now.Sub(b.lastRebind) >= 25*time.Second {
 \t\t\tneedRebind = true
+\t\t\tnotifyRoam = false
 \t\t\trebindReason = "[WG-REBIND] handshake recovery, switched to new local UDP port"
 \t\t\tb.hsStreak = 1
 \t\t\tb.rebinding = true
@@ -5806,6 +5813,7 @@ def patch_warp_suite(
 \t\t\t\tb.nextRoamDelay = time.Duration(480+mrand.IntN(421)) * time.Second
 \t\t\t} else if now.Sub(b.lastRoamAt) >= b.nextRoamDelay && now.Sub(b.lastRebind) >= 60*time.Second {
 \t\t\t\tneedRebind = true
+\t\t\t\tnotifyRoam = true
 \t\t\t\trebindReason = "[WG-ROAM] rekey-synced port roaming completed"
 \t\t\t\tb.rebinding = true
 \t\t\t\tb.lastRebind = now
@@ -5818,7 +5826,7 @@ def patch_warp_suite(
 \tb.mu.Unlock()
 
 \tif needRebind {
-\t\tif newConn, rerr := b.swapLocalUDP(ctx, rebindReason); rerr == nil && newConn != nil {
+\t\tif newConn, rerr := b.swapLocalUDP(ctx, rebindReason, notifyRoam); rerr == nil && newConn != nil {
 \t\t\tc = newConn
 \t\t}
 \t}
@@ -5904,7 +5912,7 @@ func sendWGHandshakeJunk(c net.PacketConn, ep conn.Endpoint) {
 \terrors.LogDebug(context.Background(), "[WG-JUNK] sent 2 QUIC Initial cover packets before handshake")
 }
 
-func (b *bind) swapLocalUDP(ctx context.Context, logMsg string) (net.PacketConn, error) {
+func (b *bind) swapLocalUDP(ctx context.Context, logMsg string, notifyRoam bool) (net.PacketConn, error) {
 \trebindCtx := context.Background()
 \tif ctx != nil {
 \t\trebindCtx = context.WithoutCancel(ctx)
@@ -5924,7 +5932,9 @@ func (b *bind) swapLocalUDP(ctx context.Context, logMsg string) (net.PacketConn,
 \t\t\ttime.Sleep(5 * time.Second)
 \t\t\t_ = oc.Close()
 \t\t}(oldConn)
-\t\terrors.WGRoamGen.Add(1)
+\t\tif notifyRoam {
+\t\t\terrors.WGRoamGen.Add(1)
+\t\t}
 \t\terrors.LogWarning(context.Background(), logMsg)
 \t\treturn newConn, nil
 \t}
@@ -6036,7 +6046,7 @@ func (b *bind) maybeSendWGNoise(addr net.Addr) {
                 r'peer\.timers\.newHandshake\.Mod\(\s*KeepaliveTimeout\s*\+\s*RekeyTimeout'
             )
             new_timers, n_nh = nh_pattern.subn(
-                'peer.timers.newHandshake.Mod(6*time.Second /* [WG-FAST-HEAL] */',
+                'peer.timers.newHandshake.Mod(10*time.Second /* [WG-FAST-HEAL] */',
                 timers_code,
                 count=1,
             )
