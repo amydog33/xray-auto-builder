@@ -2813,12 +2813,12 @@ func (sess *sstpSession) startSERoamPrewarmWatcher(serverDest net.Destination, d
 				if curGen == sess.seRoamGen {
 					continue
 				}
-				// 主隧道已失活时直接让常规重连接管，禁止 HotSwap 并发抢通道
+				// 主隧道已失活时让常规重连接管，禁止 HotSwap 并发抢通道
 				if sess.seUDPOnly && (sess.seUDP == nil || !sess.seUDP.isReady()) {
 					sess.seRoamGen = curGen
 					continue
 				}
-				// 等待 1.5s 让外层 WireGuard 在新端口完成 Rekey 握手与确认
+				// 等待 1.5s 让外层 WireGuard 在新端口完成 Rekey 握手与 0 延迟确认
 				select {
 				case <-time.After(1500 * time.Millisecond):
 				case <-sess.dead:
@@ -2838,11 +2838,6 @@ func (sess *sstpSession) startSERoamPrewarmWatcher(serverDest net.Destination, d
 						break
 					}
 					errors.LogWarning(context.Background(), fmt.Sprintf("[VPNGate-HotSwap] 漫游后新隧道预热失败 (第%d次): %v", attempt+1, err))
-					select {
-					case <-time.After(2 * time.Second):
-					case <-sess.dead:
-						return
-					}
 				}
 				if err != nil || newSess == nil {
 					sess.seRoamGen = errors.WGRoamGen.Load()
@@ -6054,7 +6049,7 @@ func (b *bind) maybeSendWGNoise(addr net.Addr) {
                 raise RuntimeError(f"❌ [WARP/FastHeal] 未在 {timers_path} 匹配到 newHandshake 定时器")
             with open(timers_path, "w", encoding="utf-8", newline="\n") as f:
                 f.write(new_timers)
-            print(f"  ✔ [WARP/FastHeal] 已将 {timers_path} 断流重握超时从 15s 缩短至 6s")
+            print(f"  ✔ [WARP/FastHeal] 已将 {timers_path} 断流重握超时从 15s 缩短至 10s")
 
         with open("go.mod", "r", encoding="utf-8") as f:
             gomod = f.read()
