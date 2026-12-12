@@ -1442,6 +1442,7 @@ func dialSlotSession(ctx context.Context, serverDest net.Destination, dialer int
 			ovpnProtoCache.Store(baseKey, "openvpn-udp")
 			return sess, nil
 		}
+		errors.LogWarning(bgCtx, fmt.Sprintf("[VPNGate-OVPN-UDP] %s 失败: %v", serverDest.String(), ovpnErr))
 		recordNodeFailureIfNeeded(baseKey, isBackground, ovpnErr)
 		return nil, ovpnErr
 	}
